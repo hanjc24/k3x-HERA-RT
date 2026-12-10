@@ -119,6 +119,9 @@ use k3_aiUabi::{AiGraphNode, AiParsedGraph};
 ///
 /// 阶段一先把图按稳定拓扑序解析成一条直链。真正执行时仍然以 edge 语义为准，
 /// 这里只负责给调度器一个”当前可接受”的线性顺序。
+///
+/// 除了拓扑序，这里还保留了原始 DAG 的后继表和入度表：调度器用它们做
+/// 「依赖计数 + ready queue」的真并行调度，而不是顺序跑一条链。
 #[derive(Clone)]
 pub struct TaskLink {
     /// 提交该 graph 的进程。
@@ -133,6 +136,10 @@ pub struct TaskLink {
     pub node_order: Vec<u32>,
     /// 直链对应的节点副本，顺序与 `node_order` 一致。
     pub ordered_nodes: Vec<AiGraphNode>,
+    /// `succ[node_id]` 是该节点在图里的后继列表。
+    pub succ: Vec<Vec<u32>>,
+    /// `indegree[node_id]` 是该节点在图里的初始入度（未满足依赖数）。
+    pub indegree: Vec<usize>,
 }
 
 impl TaskLink {
@@ -186,6 +193,9 @@ pub fn resolve_parsed_graph(pid: u32, graph: &AiParsedGraph) -> Result<TaskLink,
         }
     }
 
+    // Kahn 过程会消耗 indegree，先留一份给调度器做运行时依赖计数。
+    let initial_indegree = indegree.clone();
+
     let mut node_order = Vec::with_capacity(node_count);
     while let Some(node_id) = ready.pop_front() {
         node_order.push(node_id);
@@ -220,6 +230,8 @@ pub fn resolve_parsed_graph(pid: u32, graph: &AiParsedGraph) -> Result<TaskLink,
         next_node,
         node_order,
         ordered_nodes,
+        succ: outgoing,
+        indegree: initial_indegree,
     })
 }
 

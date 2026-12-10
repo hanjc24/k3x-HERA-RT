@@ -27,6 +27,29 @@ const MAP_SHARED: c_int = 0x01;
 const MAP_ANONYMOUS: c_int = 0x20;
 const MAP_FAILED: *mut c_void = !0 as *mut c_void;
 
+
+/// 构造一个行主序 `m x n x k` 的 MatMul 属性（stride 以元素为单位）。
+fn mm_attr(m: u32, n: u32, k: u32) -> MatMulAttr {
+    MatMulAttr {
+        m,
+        n,
+        k,
+        batch: 0,
+        lhs_row_stride: k,
+        lhs_col_stride: 1,
+        lhs_batch_stride: 0,
+        rhs_row_stride: n,
+        rhs_col_stride: 1,
+        rhs_batch_stride: 0,
+        out_row_stride: n,
+        out_col_stride: 1,
+        out_batch_stride: 0,
+        flags: 0,
+        accum_dtype: AiDtype::F32,
+        reserved: [0; 3],
+    }
+}
+
 fn main() {
     let channel = build_channel().expect("failed to build /dev/k3_airunner channel");
 
@@ -134,6 +157,94 @@ fn main() {
         println!(" ]");
     }
 
+
+    // ── 第二部分：并行 DAG 验证 ─────────────────────────────────────────
+    //
+    // 4 个互不依赖的 128x128 MatMul 应该被 4 个 worker 并发执行到不同 CPU 上，
+    // 共同的后继 join 必须等 4 个全部完成才能开始。
+    //
+    // 矩阵全部填 1.0，于是单个 out 的每个元素 = K，join 的每个元素 = K^3，
+    // 不需要在用户态再算一遍参考实现。
+    const PAR_N: u32 = 128;
+    println!("k3_test: submitting parallel DAG (n0 || n1 || n2 || n3) -> join");
+    let par_mgr = TensorManager::new();
+    let mut par_graph = GraphManager::new();
+
+    // 输入 tensor 必须活到 graph completion 之后：Tensor 析构会释放 mmap，
+    // 而内核在图执行期间仍引用这些用户 VA。
+    let mut par_keep_alive: Vec<k3_aiRuntime::fronted::Tensor> = Vec::new();
+    let mut par_outs: Vec<(k3_aiRuntime::fronted::AiGraphNodeId, k3_aiRuntime::fronted::Tensor)> = Vec::new();
+    for _ in 0..4 {
+        let mut lhs = par_mgr
+            .alloc_tensor(AiDtype::F32, &[PAR_N, PAR_N])
+            .expect("alloc parallel lhs failed");
+        let mut rhs = par_mgr
+            .alloc_tensor(AiDtype::F32, &[PAR_N, PAR_N])
+            .expect("alloc parallel rhs failed");
+        for value in lhs.as_f32_mut_slice() {
+            *value = 1.0;
+        }
+        for value in rhs.as_f32_mut_slice() {
+            *value = 1.0;
+        }
+        let out = par_mgr
+            .alloc_tensor(AiDtype::F32, &[PAR_N, PAR_N])
+            .expect("alloc parallel out failed");
+        let node_id = par_graph
+            .push_kernel_no_depend(AiKernelDesc::new(
+                &mm_attr(PAR_N, PAR_N, PAR_N),
+                AiTargetHint::PREFER_CPU,
+                2,
+                1,
+                &[lhs.desc(), rhs.desc(), out.desc()],
+            ))
+            .expect("push parallel node failed");
+        par_keep_alive.push(lhs);
+        par_keep_alive.push(rhs);
+        par_outs.push((node_id, out));
+    }
+
+    let join_out = par_mgr
+        .alloc_tensor(AiDtype::F32, &[PAR_N, PAR_N])
+        .expect("alloc join out failed");
+    let deps: Vec<k3_aiRuntime::fronted::AiGraphNodeId> = par_outs.iter().map(|(id, _)| *id).collect();
+    par_graph
+        .push_kernel_depend_many(
+            &deps,
+            AiKernelDesc::new(
+                &mm_attr(PAR_N, PAR_N, PAR_N),
+                AiTargetHint::PREFER_CPU,
+                2,
+                1,
+                &[par_outs[0].1.desc(), par_outs[1].1.desc(), join_out.desc()],
+            ),
+        )
+        .expect("push join node failed");
+
+    let par_blob = par_graph.freeze().expect("freeze parallel graph failed");
+    let par_entry = par_blob.submit_entry(43);
+    submit_graph(&channel, &par_entry).expect("submit parallel graph failed");
+    match wait_graph_complete(&par_entry, &channel) {
+        Ok(_) => {
+            let expected = (PAR_N * PAR_N * PAR_N) as f32;
+            let values = join_out.as_f32_slice();
+            let bad = values.iter().filter(|v| **v != expected).count();
+            if bad == 0 {
+                println!(
+                    "k3_test: parallel DAG PASS, join = {} (expect {}), nodes = 5",
+                    values[0], expected
+                );
+            } else {
+                println!(
+                    "k3_test: parallel DAG FAIL, {}/{} elements != {}",
+                    bad,
+                    values.len(),
+                    expected
+                );
+            }
+        }
+        Err(e) => println!("parallel graph execute fail with err {}", e),
+    }
 
     println!("continue , current avoid kernel access user addr");
     loop {
