@@ -18,7 +18,8 @@ pub use kernelattr::*;
 ///
 /// v2: `AiKernelDesc` 增加 `exec_path`（DirectInline 支持），新增 TAKE_READY /
 /// COMPLETE_NODE 两个 ioctl。
-pub const AI_ABI_VERSION: u32 = 2;
+/// v3: completion 消息改为携带 `token + status` 的 Data 消息（status != 0 表示图失败）。
+pub const AI_ABI_VERSION: u32 = 3;
 
 /// 张量最多记录的维度数。
 ///

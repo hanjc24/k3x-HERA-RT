@@ -504,6 +504,75 @@ fn main() {
         di_stop.store(true, Ordering::Relaxed);
     });
 
+    // ── 第五部分：DirectInline 节点超时回收 ───────────────────────────────
+    //
+    // 提交只有 DirectInline 节点的图，让一个线程取走节点但故意不回报完成。
+    // 期望：内核超时（约 2s）后把整张图按失败结束，用户侧 wait 收到 ExecutionFailed。
+    const DI_TIMEOUT_TOKEN: u32 = 45;
+    let to_mgr = TensorManager::new();
+    let mut to_graph = GraphManager::new();
+    let mut to_lhs = to_mgr
+        .alloc_tensor(AiDtype::F32, &[16, 16])
+        .expect("alloc timeout lhs failed");
+    let mut to_rhs = to_mgr
+        .alloc_tensor(AiDtype::F32, &[16, 16])
+        .expect("alloc timeout rhs failed");
+    for value in to_lhs.as_f32_mut_slice() {
+        *value = 1.0;
+    }
+    for value in to_rhs.as_f32_mut_slice() {
+        *value = 1.0;
+    }
+    let to_out = to_mgr
+        .alloc_tensor(AiDtype::F32, &[16, 16])
+        .expect("alloc timeout out failed");
+    let mut to_desc = AiKernelDesc::new(
+        &mm_attr(16, 16, 16),
+        AiTargetHint::PREFER_CPU,
+        2,
+        1,
+        &[to_lhs.desc(), to_rhs.desc(), to_out.desc()],
+    );
+    to_desc.exec_path = AiExecPath::DIRECT_INLINE;
+    to_graph
+        .push_kernel_no_depend(to_desc)
+        .expect("push timeout node failed");
+    let to_blob = to_graph.freeze().expect("freeze timeout graph failed");
+    let to_entry = to_blob.submit_entry(DI_TIMEOUT_TOKEN);
+
+    let to_stop = Arc::new(AtomicBool::new(false));
+    let took = Arc::new(AtomicBool::new(false));
+    let dev = channel.try_clone_dev().expect("clone dev failed");
+    let stop_t = to_stop.clone();
+    let took_t = took.clone();
+    std::thread::spawn(move || {
+        while !stop_t.load(Ordering::Relaxed) {
+            match take_ready(&dev, Duration::from_millis(50)) {
+                Ok(Some((token, _node))) if token == DI_TIMEOUT_TOKEN => {
+                    took_t.store(true, Ordering::Relaxed);
+                    // 故意不 complete：等内核超时回收
+                    while !stop_t.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    submit_graph(&channel, &to_entry).expect("submit timeout graph failed");
+    let started = std::time::Instant::now();
+    match wait_graph_complete_timeout(&to_entry, &channel, Duration::from_secs(10)) {
+        Err(AiRuntimeErr::ExecutionFailed) => println!(
+            "k3_test: DirectInline timeout PASS (taken={}, failed after {:?})",
+            took.load(Ordering::Relaxed),
+            started.elapsed()
+        ),
+        other => println!("k3_test: DirectInline timeout FAIL: {:?}", other),
+    }
+    to_stop.store(true, Ordering::Relaxed);
+
     println!("continue , current avoid kernel access user addr");
     loop {}
 }

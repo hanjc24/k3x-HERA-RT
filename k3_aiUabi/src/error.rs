@@ -18,6 +18,8 @@ pub enum AiRuntimeErr {
     InvalidLayout,
     /// 等待 completion 超时（对端没有在给定时间内回写 token）。
     Timeout,
+    /// 内核回报图执行失败（例如 DirectInline 节点超时/进程退出）。
+    ExecutionFailed,
 }
 
 impl fmt::Display for AiRuntimeErr {
@@ -35,6 +37,7 @@ impl fmt::Display for AiRuntimeErr {
             Self::InvalidShape => write!(f, "invalid tensor shape"),
             Self::InvalidLayout => write!(f, "invalid tensor layout"),
             Self::Timeout => write!(f, "timed out waiting for completion"),
+            Self::ExecutionFailed => write!(f, "graph execution failed"),
         }
     }
 }

@@ -293,8 +293,21 @@ pub fn wait_graph_complete_timeout(
     loop {
         // 一次把 ring 里现有的消息都看一遍，避免每条通知都睡一次。
         while let Some(msg) = reciver.try_recv() {
+            // 旧协议：Notification 只带 token（默认成功）。
             if msg.as_notification() == Some(graph_entry.user_token) {
                 return Ok(());
+            }
+            // 新协议：Data 消息携带 token + status（status != 0 表示图执行失败）。
+            if let Some(payload) = msg.as_data().filter(|p| p.len() >= 8) {
+                let token = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                if token == graph_entry.user_token {
+                    let status = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                    return if status == 0 {
+                        Ok(())
+                    } else {
+                        Err(AiRuntimeErr::ExecutionFailed)
+                    };
+                }
             }
         }
 

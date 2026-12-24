@@ -42,6 +42,9 @@ pub trait K3SchedulerOps: Send + Sync {
 
     /// 有新节点入队后调用，唤醒正在等待的 worker。
     fn notify_workers(&self);
+
+    /// 当前单调时钟（纳秒），用于 DirectInline 节点的超时判定。
+    fn now_ns(&self) -> u64;
 }
 
 pub struct Caller {}

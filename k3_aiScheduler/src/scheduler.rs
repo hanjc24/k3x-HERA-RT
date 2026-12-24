@@ -73,10 +73,26 @@ struct DirectTask {
     pid: u32,
     user_token: u32,
     node_id: u32,
+    /// 该节点允许的最晚完成时刻（单调纳秒；0 表示不设超时）。
+    deadline_ns: u64,
+}
+
+/// 已被用户执行线程取走、但还没回报完成的 DirectInline 节点。
+struct InFlight {
+    pid: u32,
+    user_token: u32,
+    node_id: u32,
+    deadline_ns: u64,
 }
 
 /// 就绪的 DirectInline 节点队列（照提交进程 pid 归属）。
 static DIRECT_QUEUE: Mutex<VecDeque<DirectTask>> = Mutex::new(VecDeque::new());
+
+/// 已被用户线程取走、尚未回报完成的 DirectInline 节点。
+static INFLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
+
+/// DirectInline 节点的默认超时（2 秒）。超时后整张图按失败结束。
+pub const DIRECT_INLINE_TIMEOUT_NS: u64 = 2_000_000_000;
 
 /// 正在执行中的图：`(pid, user_token, job)`，供用户态回报完成时按 token 找回 job。
 static JOBS: Mutex<Vec<(u32, u32, Arc<GraphJob>)>> = Mutex::new(Vec::new());
@@ -98,10 +114,11 @@ impl GraphJob {
         let Some(sender) = self.complete_sender.lock().take() else {
             return;
         };
-        if sender
-            .try_send(&Message::notification(self.user_token))
-            .is_ok()
-        {
+        // completion 携带 token + status：status 0 成功，非 0 失败。
+        let mut payload = [0u8; 8];
+        payload[0..4].copy_from_slice(&self.user_token.to_le_bytes());
+        payload[4..8].copy_from_slice(&if success { 0u32 } else { 1u32 }.to_le_bytes());
+        if sender.try_send(&Message::data(&payload)).is_ok() {
             error!(
                 "task completed, token={}, success={}",
                 self.user_token, success
@@ -166,6 +183,10 @@ fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
     if ready.is_empty() {
         return;
     }
+    // DirectInline 节点从派发时刻开始计时；没有时钟就退化成不设超时。
+    let deadline_ns = current_ops()
+        .map(|ops| ops.now_ns().saturating_add(DIRECT_INLINE_TIMEOUT_NS))
+        .unwrap_or(0);
     for node_id in ready {
         let path = job.exec_paths[node_id as usize];
         if path == AiExecPath::DIRECT_INLINE {
@@ -173,6 +194,7 @@ fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
                 pid: job.pid,
                 user_token: job.user_token,
                 node_id,
+                deadline_ns,
             });
         } else {
             NODE_QUEUE.lock().push_back(NodeTask {
@@ -324,6 +346,74 @@ fn execute_node(worker_id: usize, task: NodeTask) {
     }
 }
 
+/// 按 `(pid, token)` 查找进行中的图。
+fn find_job(pid: u32, user_token: u32) -> Option<Arc<GraphJob>> {
+    JOBS.lock()
+        .iter()
+        .find(|(p, t, _)| *p == pid && *t == user_token)
+        .map(|(_, _, job)| job.clone())
+}
+
+/// 让一张图按失败结束，并清理它残留的 DirectInline 任务 / in-flight 记录。
+fn fail_job(pid: u32, user_token: u32) {
+    if let Some(job) = find_job(pid, user_token) {
+        if !job.is_notified() {
+            job.fail();
+        }
+        if job.is_notified() {
+            unregister_job(&job);
+        }
+    }
+    DIRECT_QUEUE
+        .lock()
+        .retain(|t| !(t.pid == pid && t.user_token == user_token));
+    INFLIGHT
+        .lock()
+        .retain(|t| !(t.pid == pid && t.user_token == user_token));
+}
+
+/// 回收超时 / 进程已退出的图。由内核周期调用（约 50ms 一次）。
+///
+/// - 图所属进程已不存在 → 按失败结束；
+/// - DirectInline 节点超时（排队中或执行中）→ 整张图按失败结束并清理残留任务。
+pub fn reap(now_ns: u64, pid_alive: &dyn Fn(u32) -> bool) {
+    // 1) 进程已经退出的图
+    let dead_jobs: Vec<(u32, u32)> = {
+        let jobs = JOBS.lock();
+        jobs.iter()
+            .filter(|(pid, _, _)| !pid_alive(*pid))
+            .map(|(pid, token, _)| (*pid, *token))
+            .collect()
+    };
+    for (pid, token) in dead_jobs {
+        fail_job(pid, token);
+    }
+
+    // 2) 排队中 / 执行中超时的 DirectInline 节点
+    let mut expired: Vec<(u32, u32)> = {
+        let queue = DIRECT_QUEUE.lock();
+        queue
+            .iter()
+            .filter(|t| t.deadline_ns != 0 && t.deadline_ns <= now_ns)
+            .map(|t| (t.pid, t.user_token))
+            .collect()
+    };
+    {
+        let inflight = INFLIGHT.lock();
+        expired.extend(
+            inflight
+                .iter()
+                .filter(|t| t.deadline_ns != 0 && t.deadline_ns <= now_ns)
+                .map(|t| (t.pid, t.user_token)),
+        );
+    }
+    expired.sort_unstable();
+    expired.dedup();
+    for (pid, token) in expired {
+        fail_job(pid, token);
+    }
+}
+
 /// 用户执行线程取一个就绪的 DirectInline 节点（按 pid 归属）。
 ///
 /// 返回 `(user_token, node_id)`；没有就绪节点时返回 `None`。
@@ -331,6 +421,15 @@ pub fn take_direct_ready(pid: u32) -> Option<(u32, u32)> {
     let mut queue = DIRECT_QUEUE.lock();
     let pos = queue.iter().position(|t| t.pid == pid)?;
     let task = queue.remove(pos)?;
+    drop(queue);
+
+    INFLIGHT.lock().push(InFlight {
+        pid: task.pid,
+        user_token: task.user_token,
+        node_id: task.node_id,
+        deadline_ns: task.deadline_ns,
+    });
+
     Some((task.user_token, task.node_id))
 }
 
@@ -353,6 +452,11 @@ pub fn complete_direct_node(
             .map(|(_, _, job)| job.clone())
             .ok_or(SchedulerErr::InvalidGraph)?
     };
+
+    // 节点已经被用户线程取走并开始执行：从 INFLIGHT 中移除。
+    INFLIGHT
+        .lock()
+        .retain(|t| !(t.pid == pid && t.user_token == user_token && t.node_id == node_id));
 
     if job
         .nodes
