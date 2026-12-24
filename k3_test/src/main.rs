@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use k3_aiRuntime::fronted::{
-    AiDtype, AiExecPath, AiKernelDesc, AiTargetHint, GraphManager, MatMulAttr, TensorManager,
+    AiDtype, AiExecPath, AiGraphBlob, AiGraphNodeId, AiKernelDesc, AiTargetHint, GraphManager,
+    MatMulAttr, Tensor, TensorManager,
     error::AiRuntimeErr,
     executor::{ExecutorPolicy, shutdown_executors, spawn_executors},
     kd_uring::{
@@ -73,6 +74,89 @@ fn di_matmul(lhs: *const f32, rhs: *const f32, out: *mut f32, m: u32, n: u32, k:
             }
         }
     }
+}
+
+/// 构造一张「2 个 DIRECT_INLINE 节点 + 1 个内核 join」的图，返回
+/// (graph blob, join 输出张量, 需要保活的输入张量, 节点执行规格)。
+#[allow(clippy::type_complexity)]
+fn build_di_dag(
+    mgr: &TensorManager,
+    token: u32,
+    n: u32,
+) -> (
+    AiGraphBlob,
+    Tensor,
+    Vec<Tensor>,
+    HashMap<(u32, u32), (usize, usize, usize, u32, u32, u32)>,
+) {
+    let mut graph = GraphManager::new();
+    let mut keep = Vec::new();
+    let mut outs: Vec<(AiGraphNodeId, Tensor)> = Vec::new();
+    let mut specs = HashMap::new();
+    for _ in 0..2 {
+        let mut lhs = mgr
+            .alloc_tensor(AiDtype::F32, &[n, n])
+            .expect("alloc di lhs failed");
+        let mut rhs = mgr
+            .alloc_tensor(AiDtype::F32, &[n, n])
+            .expect("alloc di rhs failed");
+        for value in lhs.as_f32_mut_slice() {
+            *value = 1.0;
+        }
+        for value in rhs.as_f32_mut_slice() {
+            *value = 1.0;
+        }
+        let out = mgr
+            .alloc_tensor(AiDtype::F32, &[n, n])
+            .expect("alloc di out failed");
+        let mut desc = AiKernelDesc::new(
+            &mm_attr(n, n, n),
+            AiTargetHint::PREFER_CPU,
+            2,
+            1,
+            &[lhs.desc(), rhs.desc(), out.desc()],
+        );
+        desc.exec_path = AiExecPath::DIRECT_INLINE;
+        let id = graph
+            .push_kernel_no_depend(desc)
+            .expect("push di node failed");
+        specs.insert(
+            (token, id.0),
+            (
+                lhs.as_f32_slice().as_ptr() as usize,
+                rhs.as_f32_slice().as_ptr() as usize,
+                out.as_f32_slice().as_ptr() as usize,
+                n,
+                n,
+                n,
+            ),
+        );
+        keep.push(lhs);
+        keep.push(rhs);
+        outs.push((id, out));
+    }
+    let join_out = mgr
+        .alloc_tensor(AiDtype::F32, &[n, n])
+        .expect("alloc di join out failed");
+    let deps: Vec<AiGraphNodeId> = outs.iter().map(|(id, _)| *id).collect();
+    graph
+        .push_kernel_depend_many(
+            &deps,
+            AiKernelDesc::new(
+                &mm_attr(n, n, n),
+                AiTargetHint::PREFER_CPU,
+                2,
+                1,
+                &[outs[0].1.desc(), outs[1].1.desc(), join_out.desc()],
+            ),
+        )
+        .expect("push di join failed");
+    // out 张量被用户执行线程通过 specs 里的裸指针写入，必须保活到图执行完成。
+    for (_, out) in outs {
+        keep.push(out);
+    }
+    let blob = graph.freeze().expect("freeze di graph failed");
+    (blob, join_out, keep, specs)
 }
 
 fn main() {
@@ -687,6 +771,127 @@ fn main() {
         }
         Err(e) => println!("batch graph execute fail with err {}", e),
     }
+
+    // ── 第七部分：稳定性 —— 同一 token 连续提交 ────────────────────────────
+    //
+    // 连续 30 次提交同一 token 的图，验证 job 完成后被清理、token 可以复用、
+    // 执行器池持续正常工作。
+    const STAB_TOKEN: u32 = 0x5701;
+    const STAB_N: u32 = 16;
+    const STAB_ITERS: u32 = 30;
+    let st_mgr = TensorManager::new();
+    let (st_blob, st_join_out, _st_keep, st_specs) = build_di_dag(&st_mgr, STAB_TOKEN, STAB_N);
+    let st_stop = Arc::new(AtomicBool::new(false));
+    let st_specs = Arc::new(Mutex::new(st_specs));
+    let st_run = {
+        let specs = st_specs.clone();
+        move |token: u32, node_id: u32| -> bool {
+            if token != STAB_TOKEN {
+                return true;
+            }
+            let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
+            if let Some((l, r, o, m, n, k)) = spec {
+                di_matmul(l as *const f32, r as *const f32, o as *mut f32, m, n, k);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    let st_handles = spawn_executors(
+        &main_dev,
+        4,
+        ExecutorPolicy::multi_thread(),
+        st_stop.clone(),
+        st_run,
+    )
+    .expect("spawn stability executors failed");
+    let mut st_ok = 0u32;
+    for _ in 0..STAB_ITERS {
+        let entry = st_blob.submit_entry(STAB_TOKEN);
+        submit_graph(&channel, &entry).expect("submit stability graph failed");
+        match wait_graph_complete_timeout(&entry, &channel, Duration::from_secs(10)) {
+            Ok(_) => {
+                let expect = (STAB_N * STAB_N * STAB_N) as f32;
+                if st_join_out.as_f32_slice().iter().all(|v| *v == expect) {
+                    st_ok += 1;
+                } else {
+                    println!("k3_test: stability value mismatch at iter {}", st_ok);
+                    break;
+                }
+            }
+            Err(e) => {
+                println!("k3_test: stability failed at iter {}: {}", st_ok, e);
+                break;
+            }
+        }
+    }
+    let st_stats = shutdown_executors(&main_dev, &st_stop, st_handles);
+    let st_nodes: u64 = st_stats.iter().map(|s| s.nodes).sum();
+    println!(
+        "k3_test: stability repeated-token {} ({}/{}), direct nodes = {}",
+        if st_ok == STAB_ITERS { "PASS" } else { "FAIL" },
+        st_ok,
+        STAB_ITERS,
+        st_nodes
+    );
+
+    // ── 第八部分：稳定性 —— 两张图同时在飞，先等后提交的那张 ───────────────
+    //
+    // 提交 A、B 后先等 B 再等 A，验证别的 token 的 completion 不会被丢掉。
+    const STAB2_A: u32 = 0x6001;
+    const STAB2_B: u32 = 0x6002;
+    const STAB2_N: u32 = 16;
+    let s2_mgr = TensorManager::new();
+    let (s2_blob_a, s2_join_a, _s2_keep_a, s2_specs_a) = build_di_dag(&s2_mgr, STAB2_A, STAB2_N);
+    let (s2_blob_b, s2_join_b, _s2_keep_b, s2_specs_b) = build_di_dag(&s2_mgr, STAB2_B, STAB2_N);
+    let mut s2_specs = s2_specs_a;
+    s2_specs.extend(s2_specs_b);
+    let s2_stop = Arc::new(AtomicBool::new(false));
+    let s2_specs = Arc::new(Mutex::new(s2_specs));
+    let s2_run = {
+        let specs = s2_specs.clone();
+        move |token: u32, node_id: u32| -> bool {
+            if token != STAB2_A && token != STAB2_B {
+                return true;
+            }
+            let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
+            if let Some((l, r, o, m, n, k)) = spec {
+                di_matmul(l as *const f32, r as *const f32, o as *mut f32, m, n, k);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    let s2_handles = spawn_executors(
+        &main_dev,
+        4,
+        ExecutorPolicy::multi_thread(),
+        s2_stop.clone(),
+        s2_run,
+    )
+    .expect("spawn stability executors failed");
+    let s2_entry_a = s2_blob_a.submit_entry(STAB2_A);
+    let s2_entry_b = s2_blob_b.submit_entry(STAB2_B);
+    submit_graph(&channel, &s2_entry_a).expect("submit stability A failed");
+    submit_graph(&channel, &s2_entry_b).expect("submit stability B failed");
+    let s2_res_b = wait_graph_complete_timeout(&s2_entry_b, &channel, Duration::from_secs(10));
+    let s2_res_a = wait_graph_complete_timeout(&s2_entry_a, &channel, Duration::from_secs(10));
+    let s2_stats = shutdown_executors(&main_dev, &s2_stop, s2_handles);
+    let s2_nodes: u64 = s2_stats.iter().map(|s| s.nodes).sum();
+    let s2_expect = (STAB2_N * STAB2_N * STAB2_N) as f32;
+    let s2_ok = s2_res_a.is_ok()
+        && s2_res_b.is_ok()
+        && s2_join_a.as_f32_slice().iter().all(|v| *v == s2_expect)
+        && s2_join_b.as_f32_slice().iter().all(|v| *v == s2_expect);
+    println!(
+        "k3_test: stability two-in-flight {} (A={:?}, B={:?}), direct nodes = {}",
+        if s2_ok { "PASS" } else { "FAIL" },
+        s2_res_a,
+        s2_res_b,
+        s2_nodes
+    );
 
     println!("continue , current avoid kernel access user addr");
     loop {}
