@@ -16,6 +16,8 @@ pub enum AiRuntimeErr {
     AllocFailed,
     InvalidShape,
     InvalidLayout,
+    /// 等待 completion 超时（对端没有在给定时间内回写 token）。
+    Timeout,
 }
 
 impl fmt::Display for AiRuntimeErr {
@@ -32,6 +34,7 @@ impl fmt::Display for AiRuntimeErr {
             Self::AllocFailed => write!(f, "allocation failed"),
             Self::InvalidShape => write!(f, "invalid tensor shape"),
             Self::InvalidLayout => write!(f, "invalid tensor layout"),
+            Self::Timeout => write!(f, "timed out waiting for completion"),
         }
     }
 }

@@ -4,8 +4,8 @@ use core::ptr;
 use std::os::raw::{c_int, c_void};
 
 use k3_aiRuntime::fronted::{
-    AiDtype, AiKernelDesc, AiTargetHint, GraphManager, MatMulAttr, TensorManager,
-    kd_uring::{build_channel, submit_graph, wait_graph_complete}
+    AiDtype, AiKernelDesc, AiTargetHint, GraphManager, MatMulAttr, TensorManager, error::AiRuntimeErr,
+    kd_uring::{build_channel, submit_graph, wait_graph_complete, wait_graph_complete_timeout}
 };
 
 unsafe extern "C" {
@@ -244,6 +244,24 @@ fn main() {
             }
         }
         Err(e) => println!("parallel graph execute fail with err {}", e),
+    }
+
+    // ── 第三部分：completion 超时路径 ─────────────────────────────────────
+    //
+    // 构造一个「永远不会完成」的 token（只建 entry、不提交），用它做一次短超时等待。
+    // 期望：返回 AiRuntimeErr::Timeout，而不是永久挂起。
+    let never_entry = par_blob.submit_entry(0xDEAD);
+    let started = std::time::Instant::now();
+    match wait_graph_complete_timeout(
+        &never_entry,
+        &channel,
+        std::time::Duration::from_millis(200),
+    ) {
+        Err(AiRuntimeErr::Timeout) => println!(
+            "k3_test: completion timeout PASS (returned after {:?})",
+            started.elapsed()
+        ),
+        other => println!("k3_test: completion timeout FAIL: {:?}", other),
     }
 
     println!("continue , current avoid kernel access user addr");

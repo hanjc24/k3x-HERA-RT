@@ -15,14 +15,14 @@ use std::{
     },
     ptr,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
+use crate::fronted::{AI_ABI_VERSION, AiGraphSubmitEntry};
+use k3_aiUabi::error::AiRuntimeErr;
+use k3_aiUabi::*;
 use lazy_static::lazy_static;
 use ov_channels::{ChannelId, Message, Receiver, Sender, SharedMemory};
-use crate::fronted::{AI_ABI_VERSION, AiGraphSubmitEntry};
-use k3_aiUabi::*;
-use k3_aiUabi::error::AiRuntimeErr;
-
 
 // 共享内存请求/返回参数。
 // 用户传入自己 mmap 出来的共享区地址和大小，内核校验它是否是 shared backend，
@@ -48,8 +48,8 @@ pub struct ChannelMemory {
 pub struct UringChannel {
     dev: File,
     pub shared: ChannelMemory,
-    graph_sender:Option<Sender<'static>>,
-    complete_reciver:Option<Receiver<'static>>
+    graph_sender: Option<Sender<'static>>,
+    complete_reciver: Option<Receiver<'static>>,
 }
 
 // 当前进程先只允许建立一个 channel，共享区一直保留到进程退出。
@@ -193,12 +193,20 @@ pub fn build_channel() -> Result<UringChannel, AiRuntimeErr> {
         .receiver(ChannelId::new(K3_CHANNEL_RECIVERID))
         .map_err(|_| AiRuntimeErr::ChannelNotInitialized)?;
 
-    Ok(UringChannel { dev, shared, graph_sender: Some(sender_channel_0), complete_reciver: Some(reciver_channel_1) })
+    Ok(UringChannel {
+        dev,
+        shared,
+        graph_sender: Some(sender_channel_0),
+        complete_reciver: Some(reciver_channel_1),
+    })
 }
 
 /// 用户接口
 /// 提交 graph 描述。当前仍然只通过 ioctl 把 `AiGraphSubmitEntry` 指针传给内核。
-pub fn submit_graph(channel: &UringChannel, graph_entry: &AiGraphSubmitEntry) -> Result<(), AiRuntimeErr> {
+pub fn submit_graph(
+    channel: &UringChannel,
+    graph_entry: &AiGraphSubmitEntry,
+) -> Result<(), AiRuntimeErr> {
     let va = channel.shared.user_va;
 
     if va == 0
@@ -213,9 +221,13 @@ pub fn submit_graph(channel: &UringChannel, graph_entry: &AiGraphSubmitEntry) ->
         return Err(AiRuntimeErr::InvalidAbiVersion);
     }
 
-    let sender = channel.graph_sender.ok_or(AiRuntimeErr::ChannelNotInitialized)?;
+    let sender = channel
+        .graph_sender
+        .ok_or(AiRuntimeErr::ChannelNotInitialized)?;
 
-    let data = graph_entry.to_le_byte().ok_or(AiRuntimeErr::SerializeFailed)?;
+    let data = graph_entry
+        .to_le_byte()
+        .ok_or(AiRuntimeErr::SerializeFailed)?;
     sender
         .try_send(&Message::data(data))
         .map_err(|_| AiRuntimeErr::SendFailed)?;
@@ -234,18 +246,54 @@ pub fn submit_graph(channel: &UringChannel, graph_entry: &AiGraphSubmitEntry) ->
     Ok(())
 }
 
-/// completion 通路后续再接。
-pub fn wait_graph_complete(_graph_entry: &AiGraphSubmitEntry, channel: &UringChannel) -> Result<(), AiRuntimeErr> {
-    let reciver = channel.complete_reciver.ok_or(AiRuntimeErr::ChannelNotInitialized)?;
+/// 等待 completion 时默认的超时时间。
+pub const DEFAULT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 轮询 completion ring 的间隔。
+///
+/// ov-channels 只提供 `try_recv`，没有阻塞式接收，所以这里只能轮询；但不再用
+/// `yield_now()` 空转（那会把 CPU 占满），而是短睡眠，CPU 占用接近 0。
+const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// 等待 graph 完成，使用默认超时 [`DEFAULT_COMPLETION_TIMEOUT`]。
+///
+/// 超时返回 [`AiRuntimeErr::Timeout`]，而不是永久挂起。
+pub fn wait_graph_complete(
+    graph_entry: &AiGraphSubmitEntry,
+    channel: &UringChannel,
+) -> Result<(), AiRuntimeErr> {
+    wait_graph_complete_timeout(graph_entry, channel, DEFAULT_COMPLETION_TIMEOUT)
+}
+
+/// 等待 graph 完成，最多等 `timeout`。
+///
+/// 语义：
+/// - 在 completion ring 里匹配到 `user_token` 的 notification 就返回 `Ok(())`；
+/// - 其他 token 的通知会被消费掉（当前不支持多个图并发等待，先保持原有行为）；
+/// - 到时间还没等到就返回 [`AiRuntimeErr::Timeout`]，不会无限挂起。
+pub fn wait_graph_complete_timeout(
+    graph_entry: &AiGraphSubmitEntry,
+    channel: &UringChannel,
+    timeout: Duration,
+) -> Result<(), AiRuntimeErr> {
+    let reciver = channel
+        .complete_reciver
+        .ok_or(AiRuntimeErr::ChannelNotInitialized)?;
+
+    let deadline = Instant::now() + timeout;
     loop {
-        if let Some(msg) = reciver.try_recv() {
-            if let Some(token) = msg.as_notification() {
-                if token == _graph_entry.user_token {
-                    return Ok(());
-                }
+        // 一次把 ring 里现有的消息都看一遍，避免每条通知都睡一次。
+        while let Some(msg) = reciver.try_recv() {
+            if msg.as_notification() == Some(graph_entry.user_token) {
+                return Ok(());
             }
         }
-        std::thread::yield_now();
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(AiRuntimeErr::Timeout);
+        }
+        let remaining = deadline - now;
+        std::thread::sleep(COMPLETION_POLL_INTERVAL.min(remaining));
     }
 }

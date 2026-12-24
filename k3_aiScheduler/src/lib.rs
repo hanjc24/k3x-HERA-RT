@@ -10,7 +10,7 @@ pub mod scheduler;
 use core::{alloc::Layout, usize};
 
 /// 调度器需要的操作系统接口。
-pub trait K3SchedulerOps {
+pub trait K3SchedulerOps: Send + Sync {
     /// 从用户空间拷贝数据到内核空间。
     ///
     /// # Safety
@@ -34,6 +34,14 @@ pub trait K3SchedulerOps {
 
     ///启动新线程
     fn spawn_thread(&self, f: fn(usize), arg: usize);
+
+    /// worker 空闲时调用：阻塞等待，直到 `has_work()` 为 true 或被 [`Self::notify_workers`] 唤醒。
+    ///
+    /// 实现必须允许虚假唤醒，调用方会重新检查队列；也不应永久阻塞（建议带超时兜底）。
+    fn wait_for_work(&self, has_work: &dyn Fn() -> bool);
+
+    /// 有新节点入队后调用，唤醒正在等待的 worker。
+    fn notify_workers(&self);
 }
 
 pub struct Caller {}

@@ -310,6 +310,26 @@ mod tests {
     }
 
     #[test]
+    fn resolve_exposes_dag_shape_for_scheduler() {
+        // 0、1 并行 -> 2 -> 3
+        let parsed = build_graph(|graph| {
+            let a = graph.push_kernel_no_depend(AiKernelDesc::default())?;
+            let b = graph.push_kernel_no_depend(AiKernelDesc::default())?;
+            let c = graph.push_kernel_depend_many(&[a, b], AiKernelDesc::default())?;
+            let _d = graph.push_kernel_depend(c, AiKernelDesc::default())?;
+            Ok(())
+        });
+
+        let link = resolve_parsed_graph(1, &parsed).expect("resolve graph should succeed");
+
+        assert_eq!(link.indegree, vec![0, 0, 2, 1]);
+        assert_eq!(link.succ[0], vec![2]);
+        assert_eq!(link.succ[1], vec![2]);
+        assert_eq!(link.succ[2], vec![3]);
+        assert!(link.succ[3].is_empty());
+    }
+
+    #[test]
     fn reject_out_of_range_edge() {
         let mut parsed = build_graph(|graph| {
             graph.push_kernel_no_depend(AiKernelDesc::default())?;

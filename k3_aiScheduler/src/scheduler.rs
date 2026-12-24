@@ -8,7 +8,8 @@
 //! - `WORKER_COUNT` 个 worker 并发抢节点执行，绑定到不同 CPU（见内核侧
 //!   `spawn_thread` 的亲和性选择）；
 //! - 节点完成后递减后继的剩余依赖，依赖清零的后继入队；
-//! - 全部节点完成、或任一节点失败时，回写 completion token（只回写一次）。
+//! - 全部节点完成、或任一节点失败时，回写 completion token（只回写一次）；
+//! - 队列为空时 worker 阻塞等待（通过 `K3SchedulerOps::wait_for_work`），不再空转占 CPU。
 //!
 //! 后端（`k3_run_kernel`）被要求对「不同节点并发执行」是安全的：同一张图里
 //! 并行节点的输入输出 buffer 互不重叠，这一点由用户态 lowering 保证。
@@ -63,6 +64,9 @@ struct NodeTask {
 /// 全局节点级 ready 队列，所有 worker 共享。
 static NODE_QUEUE: Mutex<VecDeque<NodeTask>> = Mutex::new(VecDeque::new());
 
+/// 启动 worker 用的平台操作对象（在第一次提交时保存，worker 用它的等待/唤醒接口）。
+static SCHED_OPS: Mutex<Option<Arc<dyn K3SchedulerOps>>> = Mutex::new(None);
+
 /// worker 是否已经启动。
 static WORKERS_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -89,15 +93,60 @@ impl GraphJob {
             error!("Can't notificate caller! token={}", self.user_token);
         }
     }
+
+    /// 节点成功完成：推进后继节点的依赖计数，返回新就绪的后继节点。
+    ///
+    /// 全部节点完成时会在这里回写 completion。
+    fn complete_node(&self, node_id: u32) -> Vec<u32> {
+        let mut state = self.state.lock();
+        state.done += 1;
+
+        let mut newly_ready = Vec::new();
+        for &next in &self.succ[node_id as usize] {
+            let remaining = &mut state.remaining[next as usize];
+            *remaining -= 1;
+            if *remaining == 0 {
+                newly_ready.push(next);
+            }
+        }
+
+        if state.done == self.nodes.len() {
+            self.notify(&mut state, true);
+        }
+
+        newly_ready
+    }
+
+    /// 节点/图失败：立即回写一次失败的 completion。
+    fn fail(&self) {
+        let mut state = self.state.lock();
+        self.notify(&mut state, false);
+    }
+}
+
+/// 初始 ready 集合：所有入度为 0 的节点。
+fn initial_ready(indegree: &[usize]) -> Vec<u32> {
+    indegree
+        .iter()
+        .enumerate()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(node_id, _)| node_id as u32)
+        .collect()
+}
+
+/// 取当前保存的平台操作对象。
+fn current_ops() -> Option<Arc<dyn K3SchedulerOps>> {
+    SCHED_OPS.lock().clone()
 }
 
 /// 启动调度 worker（只启动一次）。
-fn ensure_workers(caller: &dyn K3SchedulerOps) {
+fn ensure_workers(ops: &Arc<dyn K3SchedulerOps>) {
     if WORKERS_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    *SCHED_OPS.lock() = Some(ops.clone());
     for worker_id in 0..WORKER_COUNT {
-        caller.spawn_thread(worker, worker_id);
+        ops.spawn_thread(worker, worker_id);
     }
     error!("scheduler initialized: {} worker(s) started", WORKER_COUNT);
 }
@@ -111,7 +160,8 @@ pub fn run_graph(
     complete_sender: Sender<'static>,
     tasklink: TaskLink,
 ) -> Result<(), SchedulerErr> {
-    ensure_workers(caller.as_ref());
+    let ops: Arc<dyn K3SchedulerOps> = Arc::from(caller);
+    ensure_workers(&ops);
 
     let node_count = tasklink.ordered_nodes.len();
     let mut nodes: Vec<Option<AiGraphNode>> = vec![None; node_count];
@@ -143,16 +193,17 @@ pub fn run_graph(
     }
 
     // 收集所有入度为 0 的节点作为初始 ready 集合。
-    let mut queue = NODE_QUEUE.lock();
-    for (node_id, degree) in tasklink.indegree.iter().enumerate() {
-        if *degree == 0 {
+    {
+        let mut queue = NODE_QUEUE.lock();
+        for node_id in initial_ready(&tasklink.indegree) {
             queue.push_back(NodeTask {
                 job: job.clone(),
-                node_id: node_id as u32,
+                node_id,
             });
         }
     }
-    drop(queue);
+
+    ops.notify_workers();
 
     Ok(())
 }
@@ -163,8 +214,11 @@ pub fn worker(worker_id: usize) {
         let task = NODE_QUEUE.lock().pop_front();
         match task {
             Some(task) => execute_node(worker_id, task),
-            // 队列为空时让出流水线；worker 数量固定，暂不做等待队列。
-            None => core::hint::spin_loop(),
+            // 队列为空：阻塞等待新节点入队，不再空转占用 CPU。
+            None => match current_ops() {
+                Some(ops) => ops.wait_for_work(&|| !NODE_QUEUE.lock().is_empty()),
+                None => core::hint::spin_loop(),
+            },
         }
     }
 }
@@ -179,8 +233,7 @@ fn execute_node(worker_id: usize, task: NodeTask) {
             "scheduler: node_id={} 不在图里，丢弃 token={}",
             node_id, job.user_token
         );
-        let mut state = job.state.lock();
-        job.notify(&mut state, false);
+        job.fail();
         return;
     };
 
@@ -194,28 +247,8 @@ fn execute_node(worker_id: usize, task: NodeTask) {
             "k3_run_kernel failed: worker={}, node_id={}, ret={}",
             worker_id, node_id, ret
         );
-        let mut state = job.state.lock();
-        job.notify(&mut state, false);
+        job.fail();
         return;
-    }
-
-    // 推进后继依赖；新就绪的节点先收在本地，放锁后再入全局队列，
-    // 避免 state 锁与 NODE_QUEUE 锁嵌套。
-    let mut newly_ready: Vec<u32> = Vec::new();
-    {
-        let mut state = job.state.lock();
-        state.done += 1;
-        for &next in &job.succ[node_id as usize] {
-            let remaining = &mut state.remaining[next as usize];
-            *remaining -= 1;
-            if *remaining == 0 {
-                newly_ready.push(next);
-            }
-        }
-        if state.done == job.nodes.len() {
-            job.notify(&mut state, true);
-            return;
-        }
     }
 
     error!(
@@ -223,13 +256,94 @@ fn execute_node(worker_id: usize, task: NodeTask) {
         worker_id, node_id
     );
 
+    // 推进后继依赖。新就绪的节点先入全局队列，再唤醒可能正在等待的 worker。
+    let newly_ready = job.complete_node(node_id);
     if !newly_ready.is_empty() {
-        let mut queue = NODE_QUEUE.lock();
-        for next in newly_ready {
-            queue.push_back(NodeTask {
-                job: job.clone(),
-                node_id: next,
-            });
+        {
+            let mut queue = NODE_QUEUE.lock();
+            for next in newly_ready {
+                queue.push_back(NodeTask {
+                    job: job.clone(),
+                    node_id: next,
+                });
+            }
         }
+        if let Some(ops) = current_ops() {
+            ops.notify_workers();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job_with(indegree: Vec<usize>, succ: Vec<Vec<u32>>) -> Arc<GraphJob> {
+        let node_count = indegree.len();
+        Arc::new(GraphJob {
+            user_token: 7,
+            nodes: vec![None; node_count],
+            succ,
+            state: Mutex::new(GraphState {
+                remaining: indegree,
+                done: 0,
+                notified: false,
+            }),
+            complete_sender: Mutex::new(None),
+        })
+    }
+
+    #[test]
+    fn initial_ready_only_zero_indegree() {
+        assert_eq!(initial_ready(&[0, 0, 2, 1]), vec![0, 1]);
+        assert!(initial_ready(&[]).is_empty());
+    }
+
+    #[test]
+    fn diamond_advances_only_when_all_deps_done() {
+        // 0、1 并行 -> 2 -> 3
+        let job = job_with(vec![0, 0, 2, 1], vec![vec![2], vec![2], vec![3], vec![]]);
+
+        assert!(job.complete_node(0).is_empty());
+        assert_eq!(job.complete_node(1), vec![2]);
+        assert_eq!(job.complete_node(2), vec![3]);
+        assert!(job.complete_node(3).is_empty());
+
+        let state = job.state.lock();
+        assert_eq!(state.done, 4);
+        assert!(state.notified, "last node must notify completion");
+        assert!(state.remaining.iter().all(|r| *r == 0));
+    }
+
+    #[test]
+    fn completion_is_notified_at_most_once() {
+        let job = job_with(vec![0], vec![vec![]]);
+        assert!(job.complete_node(0).is_empty());
+        assert!(job.state.lock().notified);
+
+        // 已经通知过之后，失败路径再次触发 notify 也不应重复发送。
+        job.fail();
+        assert!(job.state.lock().notified);
+    }
+
+    #[test]
+    fn failure_notifies_once_without_advancing_deps() {
+        let job = job_with(vec![0, 0, 2], vec![vec![2], vec![2], vec![]]);
+        job.fail();
+
+        let state = job.state.lock();
+        assert!(state.notified);
+        assert_eq!(state.done, 0);
+        assert_eq!(state.remaining[2], 2, "deps must not advance on failure");
+    }
+
+    #[test]
+    fn out_of_order_completion_still_respects_deps() {
+        // 2 依赖 0、1，无论谁先完成，2 只能在两者之后进入 ready。
+        let job = job_with(vec![0, 0, 2], vec![vec![2], vec![2], vec![]]);
+        assert!(job.complete_node(1).is_empty());
+        assert_eq!(job.complete_node(0), vec![2]);
+        assert!(job.complete_node(2).is_empty());
+        assert!(job.state.lock().notified);
     }
 }
