@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use k3_aiRuntime::fronted::{
-    AiDtype, AiExecPath, AiKernelDesc, AiTargetHint, GraphManager, K3_AI_COMPLETE_BATCH_MAX,
-    MatMulAttr, TensorManager,
+    AiDtype, AiExecPath, AiKernelDesc, AiTargetHint, GraphManager, K3_AI_MAX_TAKE, MatMulAttr,
+    TensorManager,
     error::AiRuntimeErr,
     kd_uring::{
-        build_channel, complete_nodes, submit_graph, take_ready, take_ready_block,
-        wait_graph_complete, wait_graph_complete_timeout, wake_executors,
+        build_channel, node_step, start_executors, stop_executors, submit_graph, take_ready_block,
+        wait_graph_complete, wait_graph_complete_timeout,
     },
 };
 
@@ -446,25 +446,50 @@ fn main() {
     //
     // 空闲时线程睡在内核 WaitQueue 里（不再 50ms 轮询）；连续有节点时攒批回报。
     let di_stop = Arc::new(AtomicBool::new(false));
-    let di_alive = Arc::new(AtomicUsize::new(0));
     let di_specs = Arc::new(Mutex::new(di_specs));
     let main_dev = channel.try_clone_dev().expect("clone dev failed");
+    start_executors(&main_dev).expect("start executors failed");
     std::thread::scope(|scope| {
         for _ in 0..4 {
             let dev = channel.try_clone_dev().expect("clone dev failed");
             let specs = di_specs.clone();
             let stop = di_stop.clone();
-            let alive = di_alive.clone();
             scope.spawn(move || {
-                alive.fetch_add(1, Ordering::Relaxed);
-                let mut batch: Vec<(u32, u32, bool)> = Vec::new();
-                'nodes: while !stop.load(Ordering::Relaxed) {
-                    let Ok(Some((token, node_id))) = take_ready_block(&dev) else {
-                        continue;
+                let mut pending: Vec<(u32, u32, bool)> = Vec::new();
+                let mut ready_hint: u32 = 0;
+                let mut waiters_hint: u32 = 0;
+                loop {
+                    let stopping = stop.load(Ordering::Relaxed);
+                    // 自适应批量：上一轮看到还有剩余就绪节点、且没有其它等待者时才加大批量；
+                    // 内核还会按 waiters 做公平截断，避免一个线程把节点抢光。
+                    let max_take = if stopping {
+                        0
+                    } else if ready_hint > 0 && waiters_hint == 0 {
+                        K3_AI_MAX_TAKE
+                    } else {
+                        1
                     };
-                    let mut next = Some((token, node_id));
-
-                    while let Some((token, node_id)) = next.take() {
+                    let timeout = if stopping { Some(Duration::ZERO) } else { None };
+                    let res = match node_step(&dev, &pending, max_take, timeout) {
+                        Ok(res) => res,
+                        Err(_) => {
+                            if stopping {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                    };
+                    pending.clear();
+                    ready_hint = res.ready_hint;
+                    waiters_hint = res.waiters_hint;
+                    if res.taken.is_empty() {
+                        if stopping {
+                            break;
+                        }
+                        continue;
+                    }
+                    for (token, node_id) in res.taken {
                         let ok = if token == DI_TOKEN {
                             let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
                             if let Some((l, r, o, m, n, k)) = spec {
@@ -476,27 +501,9 @@ fn main() {
                         } else {
                             true
                         };
-                        batch.push((token, node_id, ok));
-
-                        if batch.len() >= K3_AI_COMPLETE_BATCH_MAX || stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        // 队列里还有就绪节点就继续攒批；没有就结束本批去回报。
-                        next = take_ready(&dev, Duration::ZERO).unwrap_or(None);
-                    }
-
-                    if !batch.is_empty() {
-                        let _ = complete_nodes(&dev, &batch);
-                        batch.clear();
-                    }
-                    if stop.load(Ordering::Relaxed) {
-                        break 'nodes;
+                        pending.push((token, node_id, ok));
                     }
                 }
-                if !batch.is_empty() {
-                    let _ = complete_nodes(&dev, &batch);
-                }
-                alive.fetch_sub(1, Ordering::Relaxed);
             });
         }
 
@@ -524,11 +531,7 @@ fn main() {
         }
 
         di_stop.store(true, Ordering::Relaxed);
-        // 线程可能在检查 stop 之后才进入阻塞等待，所以反复唤醒直到都退出。
-        while di_alive.load(Ordering::Relaxed) > 0 {
-            let _ = wake_executors(&main_dev);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let _ = stop_executors(&main_dev);
     });
 
     // ── 第五部分：DirectInline 节点超时回收 ───────────────────────────────
@@ -569,6 +572,7 @@ fn main() {
 
     let to_stop = Arc::new(AtomicBool::new(false));
     let took = Arc::new(AtomicBool::new(false));
+    start_executors(&main_dev).expect("start executors failed");
     let dev = channel.try_clone_dev().expect("clone dev failed");
     let stop_t = to_stop.clone();
     let took_t = took.clone();
@@ -599,7 +603,7 @@ fn main() {
         other => println!("k3_test: DirectInline timeout FAIL: {:?}", other),
     }
     to_stop.store(true, Ordering::Relaxed);
-    let _ = wake_executors(&main_dev);
+    let _ = stop_executors(&main_dev);
 
     // ── 第六部分：DirectInline 批量回报（单执行线程一次回报多个节点）────────
     //
@@ -678,24 +682,40 @@ fn main() {
     let bt_entry = bt_blob.submit_entry(DI_BATCH_TOKEN);
 
     let bt_stop = Arc::new(AtomicBool::new(false));
-    let bt_alive = Arc::new(AtomicUsize::new(0));
-    let bt_max_batch = Arc::new(AtomicUsize::new(0));
+    let bt_max_taken = Arc::new(AtomicUsize::new(0));
     let bt_specs = Arc::new(Mutex::new(bt_specs));
+    start_executors(&main_dev).expect("start executors failed");
     std::thread::scope(|scope| {
         let dev = channel.try_clone_dev().expect("clone dev failed");
         let specs = bt_specs.clone();
         let stop = bt_stop.clone();
-        let alive = bt_alive.clone();
-        let max_batch = bt_max_batch.clone();
+        let max_taken = bt_max_taken.clone();
         scope.spawn(move || {
-            alive.fetch_add(1, Ordering::Relaxed);
-            while !stop.load(Ordering::Relaxed) {
-                let Ok(Some((token, node_id))) = take_ready_block(&dev) else {
-                    continue;
+            let mut pending: Vec<(u32, u32, bool)> = Vec::new();
+            loop {
+                let stopping = stop.load(Ordering::Relaxed);
+                // 单线程：有节点就尽量多取（自适应大 batch），没有就阻塞等待。
+                let max_take = if stopping { 0 } else { K3_AI_MAX_TAKE };
+                let timeout = if stopping { Some(Duration::ZERO) } else { None };
+                let res = match node_step(&dev, &pending, max_take, timeout) {
+                    Ok(res) => res,
+                    Err(_) => {
+                        if stopping {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
                 };
-                let mut batch: Vec<(u32, u32, bool)> = Vec::new();
-                let mut next = Some((token, node_id));
-                while let Some((token, node_id)) = next.take() {
+                pending.clear();
+                if res.taken.is_empty() {
+                    if stopping {
+                        break;
+                    }
+                    continue;
+                }
+                max_taken.fetch_max(res.taken.len(), Ordering::Relaxed);
+                for (token, node_id) in res.taken {
                     let ok = if token == DI_BATCH_TOKEN {
                         let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
                         if let Some((l, r, o, m, n, k)) = spec {
@@ -707,19 +727,9 @@ fn main() {
                     } else {
                         true
                     };
-                    batch.push((token, node_id, ok));
-                    if batch.len() >= K3_AI_COMPLETE_BATCH_MAX || stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    next = take_ready(&dev, Duration::ZERO).unwrap_or(None);
-                }
-                max_batch.fetch_max(batch.len(), Ordering::Relaxed);
-                let _ = complete_nodes(&dev, &batch);
-                if stop.load(Ordering::Relaxed) {
-                    break;
+                    pending.push((token, node_id, ok));
                 }
             }
-            alive.fetch_sub(1, Ordering::Relaxed);
         });
 
         submit_graph(&channel, &bt_entry).expect("submit batch graph failed");
@@ -729,9 +739,9 @@ fn main() {
                 let values = bt_join_out.as_f32_slice();
                 let bad = values.iter().filter(|v| **v != expect).count();
                 println!(
-                    "k3_test: DirectInline batch {} (max batch = {}), join = {} (expect {})",
+                    "k3_test: DirectInline batch {} (max taken = {}), join = {} (expect {})",
                     if bad == 0 { "PASS" } else { "FAIL" },
-                    bt_max_batch.load(Ordering::Relaxed),
+                    bt_max_taken.load(Ordering::Relaxed),
                     values[0],
                     expect
                 );
@@ -739,10 +749,7 @@ fn main() {
             Err(e) => println!("batch graph execute fail with err {}", e),
         }
         bt_stop.store(true, Ordering::Relaxed);
-        while bt_alive.load(Ordering::Relaxed) > 0 {
-            let _ = wake_executors(&main_dev);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let _ = stop_executors(&main_dev);
     });
 
     println!("continue , current avoid kernel access user addr");
