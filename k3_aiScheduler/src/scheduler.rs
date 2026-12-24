@@ -178,6 +178,16 @@ fn current_ops() -> Option<Arc<dyn K3SchedulerOps>> {
     SCHED_OPS.lock().clone()
 }
 
+/// 对一批就绪节点排序：后继更多的节点优先（更快解锁后续节点），同数按 node_id。
+fn order_ready(job: &GraphJob, mut ready: Vec<u32>) -> Vec<u32> {
+    ready.sort_by(|&a, &b| {
+        let sa = job.succ.get(a as usize).map_or(0, |s| s.len());
+        let sb = job.succ.get(b as usize).map_or(0, |s| s.len());
+        sb.cmp(&sa).then(a.cmp(&b))
+    });
+    ready
+}
+
 /// 按执行路径派发就绪节点：KernelScheduled 进内核 worker 队列，DirectInline 进用户执行队列。
 fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
     if ready.is_empty() {
@@ -187,7 +197,7 @@ fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
     let deadline_ns = current_ops()
         .map(|ops| ops.now_ns().saturating_add(DIRECT_INLINE_TIMEOUT_NS))
         .unwrap_or(0);
-    for node_id in ready {
+    for node_id in order_ready(job, ready) {
         let path = job.exec_paths[node_id as usize];
         if path == AiExecPath::DIRECT_INLINE {
             DIRECT_QUEUE.lock().push_back(DirectTask {
@@ -535,6 +545,14 @@ mod tests {
             }),
             complete_sender: Mutex::new(None),
         })
+    }
+
+    #[test]
+    fn order_ready_prefers_more_successors() {
+        // node0 -> [2,3]（2 个后继）；node1 -> [2]（1 个）；node2/3 -> []
+        let job = job_with(vec![0, 0, 2, 2], vec![vec![2, 3], vec![2], vec![], vec![]]);
+        let ordered = order_ready(&job, vec![2, 1, 3, 0]);
+        assert_eq!(ordered, vec![0, 1, 2, 3]);
     }
 
     #[test]
