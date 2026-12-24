@@ -426,3 +426,81 @@ pub fn wake_executors(dev: &File) -> Result<(), AiRuntimeErr> {
     }
     Ok(())
 }
+
+/// `NODE_STEP` 返回的结果。
+#[derive(Debug, Clone, Default)]
+pub struct NodeStepResult {
+    /// 本次取回的 `(user_token, node_id)`。
+    pub taken: Vec<(u32, u32)>,
+    /// 取完后该进程还剩多少就绪 DirectInline 节点（自适应批量用）。
+    pub ready_hint: u32,
+    /// 调用时阻塞等待该进程节点的线程数（公平性/自适应批量用）。
+    pub waiters_hint: u32,
+}
+
+/// 一次系统调用：回报上一批完成，并取下一批就绪节点。
+///
+/// `timeout` 为 `None` 表示一直等待；`Some(Duration::ZERO)` 表示不等待。
+/// `max_take` 会被截断到 `K3_AI_MAX_TAKE`，`completes` 截断到
+/// `K3_AI_COMPLETE_BATCH_MAX`。
+pub fn node_step(
+    dev: &File,
+    completes: &[(u32, u32, bool)],
+    max_take: usize,
+    timeout: Option<Duration>,
+) -> Result<NodeStepResult, AiRuntimeErr> {
+    let mut param = K3AiNodeStepParam::default();
+    let count = completes.len().min(K3_AI_COMPLETE_BATCH_MAX);
+    param.complete_count = count as u32;
+    for (slot, &(user_token, node_id, success)) in param.completes.iter_mut().zip(completes) {
+        *slot = K3AiCompleteNodeParam {
+            user_token,
+            node_id,
+            status: if success { 0 } else { 1 },
+            reserved0: 0,
+        };
+    }
+    param.max_take = max_take.min(K3_AI_MAX_TAKE) as u32;
+    param.timeout_us = match timeout {
+        None => K3_AI_TAKE_READY_WAIT_FOREVER,
+        Some(duration) => duration.as_micros().min((u32::MAX as u128) - 1) as u32,
+    };
+
+    let ret = unsafe {
+        ioctl(
+            dev.as_raw_fd(),
+            K3_AI_IOC_NODE_STEP as c_ulong,
+            (&mut param as *mut K3AiNodeStepParam) as usize,
+        )
+    };
+    if ret < 0 {
+        return Err(AiRuntimeErr::IoctlFailed);
+    }
+
+    let taken = (0..param.taken_count as usize)
+        .map(|i| (param.taken[i].user_token, param.taken[i].node_id))
+        .collect();
+    Ok(NodeStepResult {
+        taken,
+        ready_hint: param.ready_hint,
+        waiters_hint: param.waiters_hint,
+    })
+}
+
+/// 设置当前进程的持久停止标志，并唤醒其阻塞中的执行线程。
+pub fn stop_executors(dev: &File) -> Result<(), AiRuntimeErr> {
+    let ret = unsafe { ioctl(dev.as_raw_fd(), K3_AI_IOC_STOP_EXECUTORS as c_ulong, 0) };
+    if ret < 0 {
+        return Err(AiRuntimeErr::IoctlFailed);
+    }
+    Ok(())
+}
+
+/// 清除当前进程的停止标志。
+pub fn start_executors(dev: &File) -> Result<(), AiRuntimeErr> {
+    let ret = unsafe { ioctl(dev.as_raw_fd(), K3_AI_IOC_START_EXECUTORS as c_ulong, 0) };
+    if ret < 0 {
+        return Err(AiRuntimeErr::IoctlFailed);
+    }
+    Ok(())
+}

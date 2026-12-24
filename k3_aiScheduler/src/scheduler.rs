@@ -414,23 +414,55 @@ pub fn reap(now_ns: u64, pid_alive: &dyn Fn(u32) -> bool) {
     }
 }
 
+/// 取至多 `max` 个当前 pid 的就绪 DirectInline 节点（FIFO）。
+pub fn take_direct_ready_batch(pid: u32, max: usize) -> Vec<(u32, u32)> {
+    let mut taken = Vec::new();
+    if max == 0 {
+        return taken;
+    }
+
+    let mut tasks = Vec::new();
+    {
+        let mut queue = DIRECT_QUEUE.lock();
+        let mut i = 0;
+        while i < queue.len() && tasks.len() < max {
+            if queue[i].pid == pid {
+                if let Some(task) = queue.remove(i) {
+                    tasks.push(task);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    if tasks.is_empty() {
+        return taken;
+    }
+
+    let mut inflight = INFLIGHT.lock();
+    for task in tasks {
+        taken.push((task.user_token, task.node_id));
+        inflight.push(InFlight {
+            pid: task.pid,
+            user_token: task.user_token,
+            node_id: task.node_id,
+            deadline_ns: task.deadline_ns,
+        });
+    }
+    taken
+}
+
+/// 当前 pid 就绪的 DirectInline 节点数（供自适应批量/预测使用）。
+pub fn direct_ready_count(pid: u32) -> usize {
+    DIRECT_QUEUE.lock().iter().filter(|t| t.pid == pid).count()
+}
+
 /// 用户执行线程取一个就绪的 DirectInline 节点（按 pid 归属）。
 ///
 /// 返回 `(user_token, node_id)`；没有就绪节点时返回 `None`。
 pub fn take_direct_ready(pid: u32) -> Option<(u32, u32)> {
-    let mut queue = DIRECT_QUEUE.lock();
-    let pos = queue.iter().position(|t| t.pid == pid)?;
-    let task = queue.remove(pos)?;
-    drop(queue);
-
-    INFLIGHT.lock().push(InFlight {
-        pid: task.pid,
-        user_token: task.user_token,
-        node_id: task.node_id,
-        deadline_ns: task.deadline_ns,
-    });
-
-    Some((task.user_token, task.node_id))
+    take_direct_ready_batch(pid, 1).into_iter().next()
 }
 
 /// 当前 pid 是否有就绪的 DirectInline 节点（供阻塞等待的条件使用）。
