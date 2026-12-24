@@ -342,6 +342,27 @@ pub fn take_ready(dev: &File, timeout: Duration) -> Result<Option<(u32, u32)>, A
     Ok(Some((param.user_token, param.node_id)))
 }
 
+/// DirectInline：用户执行线程阻塞等一个就绪节点，直到有新节点或被 `wake_executors` 唤醒。
+///
+/// 没有节点时线程睡在内核 WaitQueue 里，不产生周期性 syscall。
+pub fn take_ready_block(dev: &File) -> Result<Option<(u32, u32)>, AiRuntimeErr> {
+    let mut param = K3AiTakeReadyParam {
+        timeout_us: K3_AI_TAKE_READY_WAIT_FOREVER,
+        ..Default::default()
+    };
+    let ret = unsafe {
+        ioctl(
+            dev.as_raw_fd(),
+            K3_AI_IOC_TAKE_READY as c_ulong,
+            (&mut param as *mut K3AiTakeReadyParam) as usize,
+        )
+    };
+    if ret < 0 {
+        return Ok(None);
+    }
+    Ok(Some((param.user_token, param.node_id)))
+}
+
 /// DirectInline：用户执行线程回报一个节点完成/失败。
 pub fn complete_node(
     dev: &File,
@@ -362,6 +383,44 @@ pub fn complete_node(
             (&param as *const K3AiCompleteNodeParam) as usize,
         )
     };
+    if ret < 0 {
+        return Err(AiRuntimeErr::IoctlFailed);
+    }
+    Ok(())
+}
+
+/// DirectInline：一次回报多个节点完成/失败（按 `K3_AI_COMPLETE_BATCH_MAX` 分片）。
+pub fn complete_nodes(dev: &File, items: &[(u32, u32, bool)]) -> Result<(), AiRuntimeErr> {
+    for chunk in items.chunks(K3_AI_COMPLETE_BATCH_MAX) {
+        let mut param = K3AiCompleteNodeBatchParam {
+            count: chunk.len() as u32,
+            ..Default::default()
+        };
+        for (slot, &(user_token, node_id, success)) in param.items.iter_mut().zip(chunk.iter()) {
+            *slot = K3AiCompleteNodeParam {
+                user_token,
+                node_id,
+                status: if success { 0 } else { 1 },
+                reserved0: 0,
+            };
+        }
+        let ret = unsafe {
+            ioctl(
+                dev.as_raw_fd(),
+                K3_AI_IOC_COMPLETE_NODE_BATCH as c_ulong,
+                (&param as *const K3AiCompleteNodeBatchParam) as usize,
+            )
+        };
+        if ret < 0 {
+            return Err(AiRuntimeErr::IoctlFailed);
+        }
+    }
+    Ok(())
+}
+
+/// 唤醒所有阻塞在 `take_ready_block` 里的用户执行线程（用于收尾）。
+pub fn wake_executors(dev: &File) -> Result<(), AiRuntimeErr> {
+    let ret = unsafe { ioctl(dev.as_raw_fd(), K3_AI_IOC_WAKE_EXECUTORS as c_ulong, 0) };
     if ret < 0 {
         return Err(AiRuntimeErr::IoctlFailed);
     }

@@ -3,16 +3,17 @@
 use core::ptr;
 use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use k3_aiRuntime::fronted::{
-    AiDtype, AiExecPath, AiKernelDesc, AiTargetHint, GraphManager, MatMulAttr, TensorManager,
+    AiDtype, AiExecPath, AiKernelDesc, AiTargetHint, GraphManager, K3_AI_COMPLETE_BATCH_MAX,
+    MatMulAttr, TensorManager,
     error::AiRuntimeErr,
     kd_uring::{
-        build_channel, complete_node, submit_graph, take_ready, wait_graph_complete,
-        wait_graph_complete_timeout,
+        build_channel, complete_nodes, submit_graph, take_ready, take_ready_block,
+        wait_graph_complete, wait_graph_complete_timeout, wake_executors,
     },
 };
 
@@ -441,40 +442,61 @@ fn main() {
     let di_blob = di_graph.freeze().expect("freeze DI graph failed");
     let di_entry = di_blob.submit_entry(DI_TOKEN);
 
-    // 用户态执行线程池：TAKE_READY -> 跑用户态算子 -> COMPLETE_NODE。
+    // 用户态执行线程池：阻塞 TAKE_READY -> 跑用户态算子 -> 批量 COMPLETE_NODE。
+    //
+    // 空闲时线程睡在内核 WaitQueue 里（不再 50ms 轮询）；连续有节点时攒批回报。
     let di_stop = Arc::new(AtomicBool::new(false));
+    let di_alive = Arc::new(AtomicUsize::new(0));
     let di_specs = Arc::new(Mutex::new(di_specs));
+    let main_dev = channel.try_clone_dev().expect("clone dev failed");
     std::thread::scope(|scope| {
         for _ in 0..4 {
             let dev = channel.try_clone_dev().expect("clone dev failed");
             let specs = di_specs.clone();
             let stop = di_stop.clone();
+            let alive = di_alive.clone();
             scope.spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    match take_ready(&dev, Duration::from_millis(50)) {
-                        Ok(Some((token, node_id))) => {
-                            let mut ok = true;
-                            if token == DI_TOKEN {
-                                let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
-                                if let Some((l, r, o, m, n, k)) = spec {
-                                    di_matmul(
-                                        l as *const f32,
-                                        r as *const f32,
-                                        o as *mut f32,
-                                        m,
-                                        n,
-                                        k,
-                                    );
-                                } else {
-                                    ok = false;
-                                }
+                alive.fetch_add(1, Ordering::Relaxed);
+                let mut batch: Vec<(u32, u32, bool)> = Vec::new();
+                'nodes: while !stop.load(Ordering::Relaxed) {
+                    let Ok(Some((token, node_id))) = take_ready_block(&dev) else {
+                        continue;
+                    };
+                    let mut next = Some((token, node_id));
+
+                    while let Some((token, node_id)) = next.take() {
+                        let ok = if token == DI_TOKEN {
+                            let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
+                            if let Some((l, r, o, m, n, k)) = spec {
+                                di_matmul(l as *const f32, r as *const f32, o as *mut f32, m, n, k);
+                                true
+                            } else {
+                                false
                             }
-                            let _ = complete_node(&dev, token, node_id, ok);
+                        } else {
+                            true
+                        };
+                        batch.push((token, node_id, ok));
+
+                        if batch.len() >= K3_AI_COMPLETE_BATCH_MAX || stop.load(Ordering::Relaxed) {
+                            break;
                         }
-                        Ok(None) => {}
-                        Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                        // 队列里还有就绪节点就继续攒批；没有就结束本批去回报。
+                        next = take_ready(&dev, Duration::ZERO).unwrap_or(None);
+                    }
+
+                    if !batch.is_empty() {
+                        let _ = complete_nodes(&dev, &batch);
+                        batch.clear();
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break 'nodes;
                     }
                 }
+                if !batch.is_empty() {
+                    let _ = complete_nodes(&dev, &batch);
+                }
+                alive.fetch_sub(1, Ordering::Relaxed);
             });
         }
 
@@ -502,6 +524,11 @@ fn main() {
         }
 
         di_stop.store(true, Ordering::Relaxed);
+        // 线程可能在检查 stop 之后才进入阻塞等待，所以反复唤醒直到都退出。
+        while di_alive.load(Ordering::Relaxed) > 0 {
+            let _ = wake_executors(&main_dev);
+            std::thread::sleep(Duration::from_millis(1));
+        }
     });
 
     // ── 第五部分：DirectInline 节点超时回收 ───────────────────────────────
@@ -547,7 +574,7 @@ fn main() {
     let took_t = took.clone();
     std::thread::spawn(move || {
         while !stop_t.load(Ordering::Relaxed) {
-            match take_ready(&dev, Duration::from_millis(50)) {
+            match take_ready_block(&dev) {
                 Ok(Some((token, _node))) if token == DI_TIMEOUT_TOKEN => {
                     took_t.store(true, Ordering::Relaxed);
                     // 故意不 complete：等内核超时回收
@@ -572,6 +599,151 @@ fn main() {
         other => println!("k3_test: DirectInline timeout FAIL: {:?}", other),
     }
     to_stop.store(true, Ordering::Relaxed);
+    let _ = wake_executors(&main_dev);
+
+    // ── 第六部分：DirectInline 批量回报（单执行线程一次回报多个节点）────────
+    //
+    // 两个独立的 DIRECT_INLINE 节点 + 一个内核 join。只有一个执行线程，它应该
+    // 在一批里取走两个节点并调用一次 COMPLETE_NODE_BATCH(count=2)。
+    const DI_BATCH_TOKEN: u32 = 46;
+    const DI_BN: u32 = 16;
+    let bt_mgr = TensorManager::new();
+    let mut bt_graph = GraphManager::new();
+    let mut _bt_keep: Vec<k3_aiRuntime::fronted::Tensor> = Vec::new();
+    let mut bt_outs: Vec<(
+        k3_aiRuntime::fronted::AiGraphNodeId,
+        k3_aiRuntime::fronted::Tensor,
+    )> = Vec::new();
+    let mut bt_specs: HashMap<(u32, u32), (usize, usize, usize, u32, u32, u32)> = HashMap::new();
+    for _ in 0..2 {
+        let mut lhs = bt_mgr
+            .alloc_tensor(AiDtype::F32, &[DI_BN, DI_BN])
+            .expect("alloc batch lhs failed");
+        let mut rhs = bt_mgr
+            .alloc_tensor(AiDtype::F32, &[DI_BN, DI_BN])
+            .expect("alloc batch rhs failed");
+        for value in lhs.as_f32_mut_slice() {
+            *value = 1.0;
+        }
+        for value in rhs.as_f32_mut_slice() {
+            *value = 1.0;
+        }
+        let out = bt_mgr
+            .alloc_tensor(AiDtype::F32, &[DI_BN, DI_BN])
+            .expect("alloc batch out failed");
+        let mut desc = AiKernelDesc::new(
+            &mm_attr(DI_BN, DI_BN, DI_BN),
+            AiTargetHint::PREFER_CPU,
+            2,
+            1,
+            &[lhs.desc(), rhs.desc(), out.desc()],
+        );
+        desc.exec_path = AiExecPath::DIRECT_INLINE;
+        let id = bt_graph
+            .push_kernel_no_depend(desc)
+            .expect("push batch node failed");
+        bt_specs.insert(
+            (DI_BATCH_TOKEN, id.0),
+            (
+                lhs.as_f32_slice().as_ptr() as usize,
+                rhs.as_f32_slice().as_ptr() as usize,
+                out.as_f32_slice().as_ptr() as usize,
+                DI_BN,
+                DI_BN,
+                DI_BN,
+            ),
+        );
+        _bt_keep.push(lhs);
+        _bt_keep.push(rhs);
+        bt_outs.push((id, out));
+    }
+    let bt_join_out = bt_mgr
+        .alloc_tensor(AiDtype::F32, &[DI_BN, DI_BN])
+        .expect("alloc batch join out failed");
+    let bt_deps: Vec<k3_aiRuntime::fronted::AiGraphNodeId> =
+        bt_outs.iter().map(|(id, _)| *id).collect();
+    bt_graph
+        .push_kernel_depend_many(
+            &bt_deps,
+            AiKernelDesc::new(
+                &mm_attr(DI_BN, DI_BN, DI_BN),
+                AiTargetHint::PREFER_CPU,
+                2,
+                1,
+                &[bt_outs[0].1.desc(), bt_outs[1].1.desc(), bt_join_out.desc()],
+            ),
+        )
+        .expect("push batch join failed");
+    let bt_blob = bt_graph.freeze().expect("freeze batch graph failed");
+    let bt_entry = bt_blob.submit_entry(DI_BATCH_TOKEN);
+
+    let bt_stop = Arc::new(AtomicBool::new(false));
+    let bt_alive = Arc::new(AtomicUsize::new(0));
+    let bt_max_batch = Arc::new(AtomicUsize::new(0));
+    let bt_specs = Arc::new(Mutex::new(bt_specs));
+    std::thread::scope(|scope| {
+        let dev = channel.try_clone_dev().expect("clone dev failed");
+        let specs = bt_specs.clone();
+        let stop = bt_stop.clone();
+        let alive = bt_alive.clone();
+        let max_batch = bt_max_batch.clone();
+        scope.spawn(move || {
+            alive.fetch_add(1, Ordering::Relaxed);
+            while !stop.load(Ordering::Relaxed) {
+                let Ok(Some((token, node_id))) = take_ready_block(&dev) else {
+                    continue;
+                };
+                let mut batch: Vec<(u32, u32, bool)> = Vec::new();
+                let mut next = Some((token, node_id));
+                while let Some((token, node_id)) = next.take() {
+                    let ok = if token == DI_BATCH_TOKEN {
+                        let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
+                        if let Some((l, r, o, m, n, k)) = spec {
+                            di_matmul(l as *const f32, r as *const f32, o as *mut f32, m, n, k);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    batch.push((token, node_id, ok));
+                    if batch.len() >= K3_AI_COMPLETE_BATCH_MAX || stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    next = take_ready(&dev, Duration::ZERO).unwrap_or(None);
+                }
+                max_batch.fetch_max(batch.len(), Ordering::Relaxed);
+                let _ = complete_nodes(&dev, &batch);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            alive.fetch_sub(1, Ordering::Relaxed);
+        });
+
+        submit_graph(&channel, &bt_entry).expect("submit batch graph failed");
+        match wait_graph_complete(&bt_entry, &channel) {
+            Ok(_) => {
+                let expect = (DI_BN * DI_BN * DI_BN) as f32;
+                let values = bt_join_out.as_f32_slice();
+                let bad = values.iter().filter(|v| **v != expect).count();
+                println!(
+                    "k3_test: DirectInline batch {} (max batch = {}), join = {} (expect {})",
+                    if bad == 0 { "PASS" } else { "FAIL" },
+                    bt_max_batch.load(Ordering::Relaxed),
+                    values[0],
+                    expect
+                );
+            }
+            Err(e) => println!("batch graph execute fail with err {}", e),
+        }
+        bt_stop.store(true, Ordering::Relaxed);
+        while bt_alive.load(Ordering::Relaxed) > 0 {
+            let _ = wake_executors(&main_dev);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
 
     println!("continue , current avoid kernel access user addr");
     loop {}
