@@ -218,10 +218,10 @@ fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
     }
 }
 
-/// 图结束后从注册表移除。
+/// 图结束后从注册表移除（按 Arc 身份，避免误删同 token 的新图）。
 fn unregister_job(job: &Arc<GraphJob>) {
     let mut jobs = JOBS.lock();
-    jobs.retain(|(pid, token, _)| !(*pid == job.pid && *token == job.user_token));
+    jobs.retain(|(_, _, entry)| !Arc::ptr_eq(entry, job));
 }
 
 /// 启动调度 worker（只启动一次）。
