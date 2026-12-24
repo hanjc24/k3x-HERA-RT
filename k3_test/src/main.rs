@@ -778,7 +778,7 @@ fn main() {
     // 执行器池持续正常工作。
     const STAB_TOKEN: u32 = 0x5701;
     const STAB_N: u32 = 16;
-    const STAB_ITERS: u32 = 30;
+    const STAB_ITERS: u32 = 60;
     let st_mgr = TensorManager::new();
     let (st_blob, st_join_out, _st_keep, st_specs) = build_di_dag(&st_mgr, STAB_TOKEN, STAB_N);
     let st_stop = Arc::new(AtomicBool::new(false));
