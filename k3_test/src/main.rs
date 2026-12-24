@@ -3,16 +3,16 @@
 use core::ptr;
 use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use k3_aiRuntime::fronted::{
-    AiDtype, AiExecPath, AiKernelDesc, AiTargetHint, GraphManager, K3_AI_MAX_TAKE, MatMulAttr,
-    TensorManager,
+    AiDtype, AiExecPath, AiKernelDesc, AiTargetHint, GraphManager, MatMulAttr, TensorManager,
     error::AiRuntimeErr,
+    executor::{ExecutorPolicy, shutdown_executors, spawn_executors},
     kd_uring::{
-        build_channel, node_step, start_executors, stop_executors, submit_graph, take_ready_block,
+        build_channel, start_executors, stop_executors, submit_graph, take_ready_block,
         wait_graph_complete, wait_graph_complete_timeout,
     },
 };
@@ -442,97 +442,58 @@ fn main() {
     let di_blob = di_graph.freeze().expect("freeze DI graph failed");
     let di_entry = di_blob.submit_entry(DI_TOKEN);
 
-    // 用户态执行线程池：阻塞 TAKE_READY -> 跑用户态算子 -> 批量 COMPLETE_NODE。
-    //
-    // 空闲时线程睡在内核 WaitQueue 里（不再 50ms 轮询）；连续有节点时攒批回报。
+    // 用户态执行线程池：改用 runtime 的统一执行器（NODE_STEP + 自适应批量）。
     let di_stop = Arc::new(AtomicBool::new(false));
     let di_specs = Arc::new(Mutex::new(di_specs));
     let main_dev = channel.try_clone_dev().expect("clone dev failed");
-    start_executors(&main_dev).expect("start executors failed");
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            let dev = channel.try_clone_dev().expect("clone dev failed");
-            let specs = di_specs.clone();
-            let stop = di_stop.clone();
-            scope.spawn(move || {
-                let mut pending: Vec<(u32, u32, bool)> = Vec::new();
-                let mut ready_hint: u32 = 0;
-                let mut waiters_hint: u32 = 0;
-                loop {
-                    let stopping = stop.load(Ordering::Relaxed);
-                    // 自适应批量：上一轮看到还有剩余就绪节点、且没有其它等待者时才加大批量；
-                    // 内核还会按 waiters 做公平截断，避免一个线程把节点抢光。
-                    let max_take = if stopping {
-                        0
-                    } else if ready_hint > 0 && waiters_hint == 0 {
-                        K3_AI_MAX_TAKE
-                    } else {
-                        1
-                    };
-                    let timeout = if stopping { Some(Duration::ZERO) } else { None };
-                    let res = match node_step(&dev, &pending, max_take, timeout) {
-                        Ok(res) => res,
-                        Err(_) => {
-                            if stopping {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(1));
-                            continue;
-                        }
-                    };
-                    pending.clear();
-                    ready_hint = res.ready_hint;
-                    waiters_hint = res.waiters_hint;
-                    if res.taken.is_empty() {
-                        if stopping {
-                            break;
-                        }
-                        continue;
-                    }
-                    for (token, node_id) in res.taken {
-                        let ok = if token == DI_TOKEN {
-                            let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
-                            if let Some((l, r, o, m, n, k)) = spec {
-                                di_matmul(l as *const f32, r as *const f32, o as *mut f32, m, n, k);
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            true
-                        };
-                        pending.push((token, node_id, ok));
-                    }
-                }
-            });
-        }
-
-        submit_graph(&channel, &di_entry).expect("submit DI graph failed");
-        match wait_graph_complete(&di_entry, &channel) {
-            Ok(_) => {
-                let expect = (DI_N * DI_N * DI_N) as f32;
-                let values = di_join_out.as_f32_slice();
-                let bad = values.iter().filter(|v| **v != expect).count();
-                if bad == 0 {
-                    println!(
-                        "k3_test: DirectInline DAG PASS, join = {} (expect {})",
-                        values[0], expect
-                    );
-                } else {
-                    println!(
-                        "k3_test: DirectInline DAG FAIL, {}/{} elements != {}",
-                        bad,
-                        values.len(),
-                        expect
-                    );
-                }
+    let di_run = {
+        let specs = di_specs.clone();
+        move |token: u32, node_id: u32| -> bool {
+            if token != DI_TOKEN {
+                return true;
             }
-            Err(e) => println!("DI graph execute fail with err {}", e),
+            let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
+            if let Some((l, r, o, m, n, k)) = spec {
+                di_matmul(l as *const f32, r as *const f32, o as *mut f32, m, n, k);
+                true
+            } else {
+                false
+            }
         }
+    };
+    let di_handles = spawn_executors(
+        &main_dev,
+        4,
+        ExecutorPolicy::multi_thread(),
+        di_stop.clone(),
+        di_run,
+    )
+    .expect("spawn executors failed");
 
-        di_stop.store(true, Ordering::Relaxed);
-        let _ = stop_executors(&main_dev);
-    });
+    submit_graph(&channel, &di_entry).expect("submit DI graph failed");
+    match wait_graph_complete(&di_entry, &channel) {
+        Ok(_) => {
+            let expect = (DI_N * DI_N * DI_N) as f32;
+            let values = di_join_out.as_f32_slice();
+            let bad = values.iter().filter(|v| **v != expect).count();
+            if bad == 0 {
+                println!(
+                    "k3_test: DirectInline DAG PASS, join = {} (expect {})",
+                    values[0], expect
+                );
+            } else {
+                println!(
+                    "k3_test: DirectInline DAG FAIL, {}/{} elements != {}",
+                    bad,
+                    values.len(),
+                    expect
+                );
+            }
+        }
+        Err(e) => println!("DI graph execute fail with err {}", e),
+    }
+
+    let _di_stats = shutdown_executors(&main_dev, &di_stop, di_handles);
 
     // ── 第五部分：DirectInline 节点超时回收 ───────────────────────────────
     //
@@ -682,75 +643,50 @@ fn main() {
     let bt_entry = bt_blob.submit_entry(DI_BATCH_TOKEN);
 
     let bt_stop = Arc::new(AtomicBool::new(false));
-    let bt_max_taken = Arc::new(AtomicUsize::new(0));
     let bt_specs = Arc::new(Mutex::new(bt_specs));
-    start_executors(&main_dev).expect("start executors failed");
-    std::thread::scope(|scope| {
-        let dev = channel.try_clone_dev().expect("clone dev failed");
+    let bt_run = {
         let specs = bt_specs.clone();
-        let stop = bt_stop.clone();
-        let max_taken = bt_max_taken.clone();
-        scope.spawn(move || {
-            let mut pending: Vec<(u32, u32, bool)> = Vec::new();
-            loop {
-                let stopping = stop.load(Ordering::Relaxed);
-                // 单线程：有节点就尽量多取（自适应大 batch），没有就阻塞等待。
-                let max_take = if stopping { 0 } else { K3_AI_MAX_TAKE };
-                let timeout = if stopping { Some(Duration::ZERO) } else { None };
-                let res = match node_step(&dev, &pending, max_take, timeout) {
-                    Ok(res) => res,
-                    Err(_) => {
-                        if stopping {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(1));
-                        continue;
-                    }
-                };
-                pending.clear();
-                if res.taken.is_empty() {
-                    if stopping {
-                        break;
-                    }
-                    continue;
-                }
-                max_taken.fetch_max(res.taken.len(), Ordering::Relaxed);
-                for (token, node_id) in res.taken {
-                    let ok = if token == DI_BATCH_TOKEN {
-                        let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
-                        if let Some((l, r, o, m, n, k)) = spec {
-                            di_matmul(l as *const f32, r as *const f32, o as *mut f32, m, n, k);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        true
-                    };
-                    pending.push((token, node_id, ok));
-                }
+        move |token: u32, node_id: u32| -> bool {
+            if token != DI_BATCH_TOKEN {
+                return true;
             }
-        });
-
-        submit_graph(&channel, &bt_entry).expect("submit batch graph failed");
-        match wait_graph_complete(&bt_entry, &channel) {
-            Ok(_) => {
-                let expect = (DI_BN * DI_BN * DI_BN) as f32;
-                let values = bt_join_out.as_f32_slice();
-                let bad = values.iter().filter(|v| **v != expect).count();
-                println!(
-                    "k3_test: DirectInline batch {} (max taken = {}), join = {} (expect {})",
-                    if bad == 0 { "PASS" } else { "FAIL" },
-                    bt_max_taken.load(Ordering::Relaxed),
-                    values[0],
-                    expect
-                );
+            let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
+            if let Some((l, r, o, m, n, k)) = spec {
+                di_matmul(l as *const f32, r as *const f32, o as *mut f32, m, n, k);
+                true
+            } else {
+                false
             }
-            Err(e) => println!("batch graph execute fail with err {}", e),
         }
-        bt_stop.store(true, Ordering::Relaxed);
-        let _ = stop_executors(&main_dev);
-    });
+    };
+    let bt_handles = spawn_executors(
+        &main_dev,
+        1,
+        ExecutorPolicy::single_thread(),
+        bt_stop.clone(),
+        bt_run,
+    )
+    .expect("spawn executors failed");
+
+    submit_graph(&channel, &bt_entry).expect("submit batch graph failed");
+    let batch_res = wait_graph_complete(&bt_entry, &channel);
+    let bt_stats = shutdown_executors(&main_dev, &bt_stop, bt_handles);
+    let max_taken = bt_stats.iter().map(|s| s.max_taken).max().unwrap_or(0);
+    match batch_res {
+        Ok(_) => {
+            let expect = (DI_BN * DI_BN * DI_BN) as f32;
+            let values = bt_join_out.as_f32_slice();
+            let bad = values.iter().filter(|v| **v != expect).count();
+            println!(
+                "k3_test: DirectInline batch {} (max taken = {}), join = {} (expect {})",
+                if bad == 0 { "PASS" } else { "FAIL" },
+                max_taken,
+                values[0],
+                expect
+            );
+        }
+        Err(e) => println!("batch graph execute fail with err {}", e),
+    }
 
     println!("continue , current avoid kernel access user addr");
     loop {}
