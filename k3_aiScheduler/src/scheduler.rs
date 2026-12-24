@@ -285,7 +285,21 @@ pub fn run_graph(
     }
 
     // 注册到 JOBS，供用户态执行线程按 token 回报完成。
-    JOBS.lock().push((job.pid, job.user_token, job.clone()));
+    {
+        let mut jobs = JOBS.lock();
+        // 同一进程的 token 可复用：先清掉同 key 且已经结束（已通知）的旧 job；
+        // 若还有未结束的同 key job，则拒绝重复提交，避免完成回报串到旧 job。
+        jobs.retain(|(p, t, old_job)| {
+            !(*p == job.pid && *t == job.user_token) || !old_job.is_notified()
+        });
+        if jobs
+            .iter()
+            .any(|(p, t, _)| *p == job.pid && *t == job.user_token)
+        {
+            return Err(SchedulerErr::InvalidGraph);
+        }
+        jobs.push((job.pid, job.user_token, job.clone()));
+    }
 
     // 把所有入度为 0 的节点按执行路径派发。
     dispatch_ready(&job, initial_ready(&tasklink.indegree));
