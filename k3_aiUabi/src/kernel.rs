@@ -40,3 +40,21 @@ impl AiTargetHint {
         matches!(self.0, 0..=3)
     }
 }
+
+/// 节点由哪一侧执行。
+///
+/// 这是用户态在 lowering 时声明的执行路径（v1 由用户声明，后续可由调度器按负载选择）：
+/// - `KERNEL_SCHEDULED`：内核 worker 调 `k3_run_kernel` 执行（默认路径）；
+/// - `DIRECT_INLINE`：内核调度器只负责依赖与派发，节点由用户态执行线程执行。
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct AiExecPath(pub u8);
+
+impl AiExecPath {
+    pub const KERNEL_SCHEDULED: Self = Self(0);
+    pub const DIRECT_INLINE: Self = Self(1);
+
+    pub const fn is_known(self) -> bool {
+        matches!(self.0, 0..=1)
+    }
+}

@@ -7,7 +7,7 @@
 
 use crate::{MAX_DIM, MAX_SUBMIT_TENSORS};
 
-use super::kernel::{AiTargetHint, KernelOp};
+use super::kernel::{AiExecPath, AiTargetHint, KernelOp};
 use super::kernelattr::AiKernelAttr;
 
 /// tensor 元素类型。
@@ -203,6 +203,9 @@ pub struct AiKernelDesc {
     /// 用户态对目标的倾向(hint)。实际调度由调度器决定。
     pub target_hint: AiTargetHint,
 
+    /// 执行路径：内核调度执行（默认）还是用户态 DirectInline 执行。
+    pub exec_path: AiExecPath,
+
     /// 输入 tensor 数量。输入必须放在 tensors 数组前部。
     pub input_count: u32,
 
@@ -230,6 +233,7 @@ impl Default for AiKernelDesc {
         Self {
             op: KernelOp::INVALID,
             target_hint: AiTargetHint::AUTO,
+            exec_path: AiExecPath::KERNEL_SCHEDULED,
 
             input_count: 0,
             output_count: 0,
@@ -278,6 +282,7 @@ impl AiKernelDesc {
         let mut desc = Self {
             op,
             target_hint,
+            exec_path: AiExecPath::KERNEL_SCHEDULED,
             input_count,
             output_count,
             ..Self::default()

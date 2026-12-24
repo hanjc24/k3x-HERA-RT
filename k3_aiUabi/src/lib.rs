@@ -15,7 +15,10 @@ pub use kernelattr::*;
 // ── 常量 ──────────────────────────────────────────────────────
 
 /// 当前 AI runtime UAPI 版本。
-pub const AI_ABI_VERSION: u32 = 1;
+///
+/// v2: `AiKernelDesc` 增加 `exec_path`（DirectInline 支持），新增 TAKE_READY /
+/// COMPLETE_NODE 两个 ioctl。
+pub const AI_ABI_VERSION: u32 = 2;
 
 /// 张量最多记录的维度数。
 ///
@@ -35,6 +38,34 @@ pub const MAX_SUBMIT_TENSORS: usize = 8;
 
 pub const K3_AI_IOC_BUILD_CHANNEL: u32 = 0x4B33_0001;
 pub const K3_AI_IOC_SUBMIT_GRAPH: u32 = 0x4B33_0002;
+/// 用户执行线程取一个就绪的 DirectInline 节点（可阻塞等待）。
+pub const K3_AI_IOC_TAKE_READY: u32 = 0x4B33_0003;
+/// 用户执行线程回报一个 DirectInline 节点完成/失败。
+pub const K3_AI_IOC_COMPLETE_NODE: u32 = 0x4B33_0004;
+
+/// TAKE_READY 的请求/响应结构。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct K3AiTakeReadyParam {
+    /// 最多等待多少微秒；0 表示不等待。
+    pub timeout_us: u32,
+    /// 返回：节点所属 graph 的 user token。
+    pub user_token: u32,
+    /// 返回：节点 id。
+    pub node_id: u32,
+    pub reserved0: u32,
+}
+
+/// COMPLETE_NODE 的参数结构。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct K3AiCompleteNodeParam {
+    pub user_token: u32,
+    pub node_id: u32,
+    /// 0 表示成功，非 0 表示失败。
+    pub status: u32,
+    pub reserved0: u32,
+}
 
 //  2 个 channel 走最小闭环。
 pub const K3_CHANNEL_COUNT: usize = 2;

@@ -1,11 +1,19 @@
 //! k3 AI runtime 集成测试，验证 channel 建立和共享区内存保活。
 
 use core::ptr;
+use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use k3_aiRuntime::fronted::{
-    AiDtype, AiKernelDesc, AiTargetHint, GraphManager, MatMulAttr, TensorManager, error::AiRuntimeErr,
-    kd_uring::{build_channel, submit_graph, wait_graph_complete, wait_graph_complete_timeout}
+    AiDtype, AiExecPath, AiKernelDesc, AiTargetHint, GraphManager, MatMulAttr, TensorManager,
+    error::AiRuntimeErr,
+    kd_uring::{
+        build_channel, complete_node, submit_graph, take_ready, wait_graph_complete,
+        wait_graph_complete_timeout,
+    },
 };
 
 unsafe extern "C" {
@@ -26,7 +34,6 @@ const PROT_WRITE: c_int = 0x2;
 const MAP_SHARED: c_int = 0x01;
 const MAP_ANONYMOUS: c_int = 0x20;
 const MAP_FAILED: *mut c_void = !0 as *mut c_void;
-
 
 /// 构造一个行主序 `m x n x k` 的 MatMul 属性（stride 以元素为单位）。
 fn mm_attr(m: u32, n: u32, k: u32) -> MatMulAttr {
@@ -50,11 +57,30 @@ fn mm_attr(m: u32, n: u32, k: u32) -> MatMulAttr {
     }
 }
 
+/// 用户态朴素 F32 行主序 MatMul：out[m][n] = lhs[m][k] * rhs[k][n]。
+///
+/// DirectInline 执行线程用它来跑用户态节点。
+fn di_matmul(lhs: *const f32, rhs: *const f32, out: *mut f32, m: u32, n: u32, k: u32) {
+    unsafe {
+        for i in 0..m as usize {
+            for j in 0..n as usize {
+                let mut acc = 0.0_f32;
+                for kk in 0..k as usize {
+                    acc += *lhs.add(i * k as usize + kk) * *rhs.add(kk * n as usize + j);
+                }
+                *out.add(i * n as usize + j) = acc;
+            }
+        }
+    }
+}
+
 fn main() {
     let channel = build_channel().expect("failed to build /dev/k3_airunner channel");
 
-    println!("k3_test: channel built, va={:#x}, size={:#x}",
-        channel.shared.user_va, channel.shared.size_bytes);
+    println!(
+        "k3_test: channel built, va={:#x}, size={:#x}",
+        channel.shared.user_va, channel.shared.size_bytes
+    );
 
     let tensor_mgr = TensorManager::new();
     let mut graph = GraphManager::new();
@@ -65,77 +91,149 @@ fn main() {
     // d: 2×2 @ 2×3 = 2×3 (使用 a_out 和 b_out)
 
     // === node a ===
-    let mut a_lhs = tensor_mgr.alloc_tensor(AiDtype::F32, &[2, 3]).expect("alloc a_lhs failed");
-    let mut a_rhs = tensor_mgr.alloc_tensor(AiDtype::F32, &[3, 2]).expect("alloc a_rhs failed");
-    let a_out = tensor_mgr.alloc_tensor(AiDtype::F32, &[2, 2]).expect("alloc a_out failed");
+    let mut a_lhs = tensor_mgr
+        .alloc_tensor(AiDtype::F32, &[2, 3])
+        .expect("alloc a_lhs failed");
+    let mut a_rhs = tensor_mgr
+        .alloc_tensor(AiDtype::F32, &[3, 2])
+        .expect("alloc a_rhs failed");
+    let a_out = tensor_mgr
+        .alloc_tensor(AiDtype::F32, &[2, 2])
+        .expect("alloc a_out failed");
 
     {
         let lhs = a_lhs.as_f32_mut_slice();
-        lhs[0] = 1.0; lhs[1] = 2.0; lhs[2] = 3.0;
-        lhs[3] = 4.0; lhs[4] = 5.0; lhs[5] = 6.0;
+        lhs[0] = 1.0;
+        lhs[1] = 2.0;
+        lhs[2] = 3.0;
+        lhs[3] = 4.0;
+        lhs[4] = 5.0;
+        lhs[5] = 6.0;
 
         let rhs = a_rhs.as_f32_mut_slice();
-        rhs[0] = 1.0; rhs[1] = 0.0;
-        rhs[2] = 0.0; rhs[3] = 1.0;
-        rhs[4] = 0.0; rhs[5] = 0.0;
+        rhs[0] = 1.0;
+        rhs[1] = 0.0;
+        rhs[2] = 0.0;
+        rhs[3] = 1.0;
+        rhs[4] = 0.0;
+        rhs[5] = 0.0;
     }
 
-    let a_node = graph.push_kernel_no_depend(AiKernelDesc::new(
-        &MatMulAttr {
-            m: 2, n: 2, k: 3, batch: 0,
-            lhs_row_stride: 3, lhs_col_stride: 1, lhs_batch_stride: 0,
-            rhs_row_stride: 2, rhs_col_stride: 1, rhs_batch_stride: 0,
-            out_row_stride: 2, out_col_stride: 1, out_batch_stride: 0,
-            flags: 0, accum_dtype: AiDtype::F32, reserved: [0; 3],
-        },
-        AiTargetHint::PREFER_CPU, 2, 1,
-        &[a_lhs.desc(), a_rhs.desc(), a_out.desc()]
-    )).expect("failed to push node a");
+    let a_node = graph
+        .push_kernel_no_depend(AiKernelDesc::new(
+            &MatMulAttr {
+                m: 2,
+                n: 2,
+                k: 3,
+                batch: 0,
+                lhs_row_stride: 3,
+                lhs_col_stride: 1,
+                lhs_batch_stride: 0,
+                rhs_row_stride: 2,
+                rhs_col_stride: 1,
+                rhs_batch_stride: 0,
+                out_row_stride: 2,
+                out_col_stride: 1,
+                out_batch_stride: 0,
+                flags: 0,
+                accum_dtype: AiDtype::F32,
+                reserved: [0; 3],
+            },
+            AiTargetHint::PREFER_CPU,
+            2,
+            1,
+            &[a_lhs.desc(), a_rhs.desc(), a_out.desc()],
+        ))
+        .expect("failed to push node a");
 
     // === node b ===
-    let mut b_lhs = tensor_mgr.alloc_tensor(AiDtype::F32, &[2, 2]).expect("alloc b_lhs failed");
-    let mut b_rhs = tensor_mgr.alloc_tensor(AiDtype::F32, &[2, 3]).expect("alloc b_rhs failed");
-    let b_out = tensor_mgr.alloc_tensor(AiDtype::F32, &[2, 3]).expect("alloc b_out failed");
+    let mut b_lhs = tensor_mgr
+        .alloc_tensor(AiDtype::F32, &[2, 2])
+        .expect("alloc b_lhs failed");
+    let mut b_rhs = tensor_mgr
+        .alloc_tensor(AiDtype::F32, &[2, 3])
+        .expect("alloc b_rhs failed");
+    let b_out = tensor_mgr
+        .alloc_tensor(AiDtype::F32, &[2, 3])
+        .expect("alloc b_out failed");
 
     {
         let lhs = b_lhs.as_f32_mut_slice();
-        lhs[0] = 2.0; lhs[1] = 0.0;
-        lhs[2] = 0.0; lhs[3] = 2.0;
+        lhs[0] = 2.0;
+        lhs[1] = 0.0;
+        lhs[2] = 0.0;
+        lhs[3] = 2.0;
 
         let rhs = b_rhs.as_f32_mut_slice();
-        rhs[0] = 1.0; rhs[1] = 2.0; rhs[2] = 3.0;
-        rhs[3] = 4.0; rhs[4] = 5.0; rhs[5] = 6.0;
+        rhs[0] = 1.0;
+        rhs[1] = 2.0;
+        rhs[2] = 3.0;
+        rhs[3] = 4.0;
+        rhs[4] = 5.0;
+        rhs[5] = 6.0;
     }
 
-    let b_node = graph.push_kernel_no_depend(AiKernelDesc::new(
-        &MatMulAttr {
-            m: 2, n: 3, k: 2, batch: 0,
-            lhs_row_stride: 2, lhs_col_stride: 1, lhs_batch_stride: 0,
-            rhs_row_stride: 3, rhs_col_stride: 1, rhs_batch_stride: 0,
-            out_row_stride: 3, out_col_stride: 1, out_batch_stride: 0,
-            flags: 0, accum_dtype: AiDtype::F32, reserved: [0; 3],
-        },
-        AiTargetHint::PREFER_CPU, 2, 1,
-        &[b_lhs.desc(), b_rhs.desc(), b_out.desc()]
-    )).expect("failed to push node b");
+    let b_node = graph
+        .push_kernel_no_depend(AiKernelDesc::new(
+            &MatMulAttr {
+                m: 2,
+                n: 3,
+                k: 2,
+                batch: 0,
+                lhs_row_stride: 2,
+                lhs_col_stride: 1,
+                lhs_batch_stride: 0,
+                rhs_row_stride: 3,
+                rhs_col_stride: 1,
+                rhs_batch_stride: 0,
+                out_row_stride: 3,
+                out_col_stride: 1,
+                out_batch_stride: 0,
+                flags: 0,
+                accum_dtype: AiDtype::F32,
+                reserved: [0; 3],
+            },
+            AiTargetHint::PREFER_CPU,
+            2,
+            1,
+            &[b_lhs.desc(), b_rhs.desc(), b_out.desc()],
+        ))
+        .expect("failed to push node b");
 
     // === node d: 依赖 a 和 b ===
-    let d_out = tensor_mgr.alloc_tensor(AiDtype::F32, &[2, 3]).expect("alloc d_out failed");
+    let d_out = tensor_mgr
+        .alloc_tensor(AiDtype::F32, &[2, 3])
+        .expect("alloc d_out failed");
 
-    let _d_node = graph.push_kernel_depend_many(
-        &[a_node, b_node],
-        AiKernelDesc::new(
-            &MatMulAttr {
-                m: 2, n: 3, k: 2, batch: 0,
-                lhs_row_stride: 2, lhs_col_stride: 1, lhs_batch_stride: 0,
-                rhs_row_stride: 3, rhs_col_stride: 1, rhs_batch_stride: 0,
-                out_row_stride: 3, out_col_stride: 1, out_batch_stride: 0,
-                flags: 0, accum_dtype: AiDtype::F32, reserved: [0; 3],
-            },
-            AiTargetHint::PREFER_CPU, 2, 1,
-            &[a_out.desc(), b_out.desc(), d_out.desc()]
+    let _d_node = graph
+        .push_kernel_depend_many(
+            &[a_node, b_node],
+            AiKernelDesc::new(
+                &MatMulAttr {
+                    m: 2,
+                    n: 3,
+                    k: 2,
+                    batch: 0,
+                    lhs_row_stride: 2,
+                    lhs_col_stride: 1,
+                    lhs_batch_stride: 0,
+                    rhs_row_stride: 3,
+                    rhs_col_stride: 1,
+                    rhs_batch_stride: 0,
+                    out_row_stride: 3,
+                    out_col_stride: 1,
+                    out_batch_stride: 0,
+                    flags: 0,
+                    accum_dtype: AiDtype::F32,
+                    reserved: [0; 3],
+                },
+                AiTargetHint::PREFER_CPU,
+                2,
+                1,
+                &[a_out.desc(), b_out.desc(), d_out.desc()],
+            ),
         )
-    ).expect("failed to push node d");
+        .expect("failed to push node d");
 
     let blob = graph.freeze().expect("failed to freeze graph");
     let entry = blob.submit_entry(42);
@@ -157,7 +255,6 @@ fn main() {
         println!(" ]");
     }
 
-
     // ── 第二部分：并行 DAG 验证 ─────────────────────────────────────────
     //
     // 4 个互不依赖的 128x128 MatMul 应该被 4 个 worker 并发执行到不同 CPU 上，
@@ -173,7 +270,10 @@ fn main() {
     // 输入 tensor 必须活到 graph completion 之后：Tensor 析构会释放 mmap，
     // 而内核在图执行期间仍引用这些用户 VA。
     let mut par_keep_alive: Vec<k3_aiRuntime::fronted::Tensor> = Vec::new();
-    let mut par_outs: Vec<(k3_aiRuntime::fronted::AiGraphNodeId, k3_aiRuntime::fronted::Tensor)> = Vec::new();
+    let mut par_outs: Vec<(
+        k3_aiRuntime::fronted::AiGraphNodeId,
+        k3_aiRuntime::fronted::Tensor,
+    )> = Vec::new();
     for _ in 0..4 {
         let mut lhs = par_mgr
             .alloc_tensor(AiDtype::F32, &[PAR_N, PAR_N])
@@ -207,7 +307,8 @@ fn main() {
     let join_out = par_mgr
         .alloc_tensor(AiDtype::F32, &[PAR_N, PAR_N])
         .expect("alloc join out failed");
-    let deps: Vec<k3_aiRuntime::fronted::AiGraphNodeId> = par_outs.iter().map(|(id, _)| *id).collect();
+    let deps: Vec<k3_aiRuntime::fronted::AiGraphNodeId> =
+        par_outs.iter().map(|(id, _)| *id).collect();
     par_graph
         .push_kernel_depend_many(
             &deps,
@@ -264,8 +365,145 @@ fn main() {
         other => println!("k3_test: completion timeout FAIL: {:?}", other),
     }
 
-    println!("continue , current avoid kernel access user addr");
-    loop {
-        
+    // ── 第四部分：DirectInline + 内核调度下发 ─────────────────────────────
+    //
+    // 图：n0 || n1（DIRECT_INLINE，用户执行线程跑）-> join（KERNEL_SCHEDULED，内核 worker 跑）。
+    // 验证内核调度器把 DirectInline 节点派给用户执行线程，join 在两个前驱完成后被放行。
+    const DI_N: u32 = 64;
+    const DI_TOKEN: u32 = 44;
+    let di_mgr = TensorManager::new();
+    let mut di_graph = GraphManager::new();
+    let mut _di_keep: Vec<k3_aiRuntime::fronted::Tensor> = Vec::new();
+    let mut di_outs: Vec<(
+        k3_aiRuntime::fronted::AiGraphNodeId,
+        k3_aiRuntime::fronted::Tensor,
+    )> = Vec::new();
+    let mut di_specs: HashMap<(u32, u32), (usize, usize, usize, u32, u32, u32)> = HashMap::new();
+    for _ in 0..2 {
+        let mut lhs = di_mgr
+            .alloc_tensor(AiDtype::F32, &[DI_N, DI_N])
+            .expect("alloc DI lhs failed");
+        let mut rhs = di_mgr
+            .alloc_tensor(AiDtype::F32, &[DI_N, DI_N])
+            .expect("alloc DI rhs failed");
+        for value in lhs.as_f32_mut_slice() {
+            *value = 1.0;
+        }
+        for value in rhs.as_f32_mut_slice() {
+            *value = 1.0;
+        }
+        let out = di_mgr
+            .alloc_tensor(AiDtype::F32, &[DI_N, DI_N])
+            .expect("alloc DI out failed");
+        let mut desc = AiKernelDesc::new(
+            &mm_attr(DI_N, DI_N, DI_N),
+            AiTargetHint::PREFER_CPU,
+            2,
+            1,
+            &[lhs.desc(), rhs.desc(), out.desc()],
+        );
+        desc.exec_path = AiExecPath::DIRECT_INLINE;
+        let id = di_graph
+            .push_kernel_no_depend(desc)
+            .expect("push DI node failed");
+        di_specs.insert(
+            (DI_TOKEN, id.0),
+            (
+                lhs.as_f32_slice().as_ptr() as usize,
+                rhs.as_f32_slice().as_ptr() as usize,
+                out.as_f32_slice().as_ptr() as usize,
+                DI_N,
+                DI_N,
+                DI_N,
+            ),
+        );
+        _di_keep.push(lhs);
+        _di_keep.push(rhs);
+        di_outs.push((id, out));
     }
+    let di_join_out = di_mgr
+        .alloc_tensor(AiDtype::F32, &[DI_N, DI_N])
+        .expect("alloc DI join out failed");
+    let di_deps: Vec<k3_aiRuntime::fronted::AiGraphNodeId> =
+        di_outs.iter().map(|(id, _)| *id).collect();
+    di_graph
+        .push_kernel_depend_many(
+            &di_deps,
+            AiKernelDesc::new(
+                &mm_attr(DI_N, DI_N, DI_N),
+                AiTargetHint::PREFER_CPU,
+                2,
+                1,
+                &[di_outs[0].1.desc(), di_outs[1].1.desc(), di_join_out.desc()],
+            ),
+        )
+        .expect("push DI join failed");
+    let di_blob = di_graph.freeze().expect("freeze DI graph failed");
+    let di_entry = di_blob.submit_entry(DI_TOKEN);
+
+    // 用户态执行线程池：TAKE_READY -> 跑用户态算子 -> COMPLETE_NODE。
+    let di_stop = Arc::new(AtomicBool::new(false));
+    let di_specs = Arc::new(Mutex::new(di_specs));
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let dev = channel.try_clone_dev().expect("clone dev failed");
+            let specs = di_specs.clone();
+            let stop = di_stop.clone();
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match take_ready(&dev, Duration::from_millis(50)) {
+                        Ok(Some((token, node_id))) => {
+                            let mut ok = true;
+                            if token == DI_TOKEN {
+                                let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
+                                if let Some((l, r, o, m, n, k)) = spec {
+                                    di_matmul(
+                                        l as *const f32,
+                                        r as *const f32,
+                                        o as *mut f32,
+                                        m,
+                                        n,
+                                        k,
+                                    );
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            let _ = complete_node(&dev, token, node_id, ok);
+                        }
+                        Ok(None) => {}
+                        Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+            });
+        }
+
+        submit_graph(&channel, &di_entry).expect("submit DI graph failed");
+        match wait_graph_complete(&di_entry, &channel) {
+            Ok(_) => {
+                let expect = (DI_N * DI_N * DI_N) as f32;
+                let values = di_join_out.as_f32_slice();
+                let bad = values.iter().filter(|v| **v != expect).count();
+                if bad == 0 {
+                    println!(
+                        "k3_test: DirectInline DAG PASS, join = {} (expect {})",
+                        values[0], expect
+                    );
+                } else {
+                    println!(
+                        "k3_test: DirectInline DAG FAIL, {}/{} elements != {}",
+                        bad,
+                        values.len(),
+                        expect
+                    );
+                }
+            }
+            Err(e) => println!("DI graph execute fail with err {}", e),
+        }
+
+        di_stop.store(true, Ordering::Relaxed);
+    });
+
+    println!("continue , current avoid kernel access user addr");
+    loop {}
 }

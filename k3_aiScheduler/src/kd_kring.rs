@@ -237,7 +237,9 @@ pub fn resolve_parsed_graph(pid: u32, graph: &AiParsedGraph) -> Result<TaskLink,
 
 #[cfg(test)]
 mod tests {
-    use k3_aiUabi::{AiGraphBuildError, AiGraphEdge, AiGraphParser, AiKernelDesc, GraphManager};
+    use k3_aiUabi::{
+        AiExecPath, AiGraphBuildError, AiGraphEdge, AiGraphParser, AiKernelDesc, GraphManager,
+    };
 
     use super::*;
 
@@ -327,6 +329,23 @@ mod tests {
         assert_eq!(link.succ[1], vec![2]);
         assert_eq!(link.succ[2], vec![3]);
         assert!(link.succ[3].is_empty());
+    }
+
+    #[test]
+    fn resolve_keeps_exec_path() {
+        let parsed = build_graph(|graph| {
+            let a = graph.push_kernel_no_depend(AiKernelDesc::default())?;
+            let mut inline = AiKernelDesc::default();
+            inline.exec_path = AiExecPath::DIRECT_INLINE;
+            let _b = graph.push_kernel_depend(a, inline)?;
+            Ok(())
+        });
+
+        let link = resolve_parsed_graph(1, &parsed).expect("resolve graph should succeed");
+        let by_id = |id: u32| link.iter().find(|n| n.node_id == id).unwrap();
+
+        assert_eq!(by_id(0).desc.exec_path, AiExecPath::KERNEL_SCHEDULED);
+        assert_eq!(by_id(1).desc.exec_path, AiExecPath::DIRECT_INLINE);
     }
 
     #[test]

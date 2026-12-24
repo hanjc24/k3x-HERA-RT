@@ -52,6 +52,15 @@ pub struct UringChannel {
     complete_reciver: Option<Receiver<'static>>,
 }
 
+impl UringChannel {
+    /// 复制一份设备 fd，供多线程执行器（DirectInline 的 TAKE_READY / COMPLETE_NODE）使用。
+    pub fn try_clone_dev(&self) -> Result<File, AiRuntimeErr> {
+        self.dev
+            .try_clone()
+            .map_err(|_| AiRuntimeErr::DeviceOpenFailed)
+    }
+}
+
 // 当前进程先只允许建立一个 channel，共享区一直保留到进程退出。
 lazy_static! {
     static ref CHANNEL_MEMORY: Mutex<Option<Arc<MmapMemory>>> = Mutex::new(None);
@@ -296,4 +305,52 @@ pub fn wait_graph_complete_timeout(
         let remaining = deadline - now;
         std::thread::sleep(COMPLETION_POLL_INTERVAL.min(remaining));
     }
+}
+
+/// DirectInline：用户执行线程取一个就绪节点。
+///
+/// 内核 `TAKE_READY` 在 `timeout` 内没有就绪节点时返回 `WouldBlock`，这里映射成
+/// `Ok(None)`；其他错误也先按"没取到"处理（v1 原型）。
+pub fn take_ready(dev: &File, timeout: Duration) -> Result<Option<(u32, u32)>, AiRuntimeErr> {
+    let mut param = K3AiTakeReadyParam {
+        timeout_us: timeout.as_micros().min(u32::MAX as u128) as u32,
+        ..Default::default()
+    };
+    let ret = unsafe {
+        ioctl(
+            dev.as_raw_fd(),
+            K3_AI_IOC_TAKE_READY as c_ulong,
+            (&mut param as *mut K3AiTakeReadyParam) as usize,
+        )
+    };
+    if ret < 0 {
+        return Ok(None);
+    }
+    Ok(Some((param.user_token, param.node_id)))
+}
+
+/// DirectInline：用户执行线程回报一个节点完成/失败。
+pub fn complete_node(
+    dev: &File,
+    user_token: u32,
+    node_id: u32,
+    success: bool,
+) -> Result<(), AiRuntimeErr> {
+    let param = K3AiCompleteNodeParam {
+        user_token,
+        node_id,
+        status: if success { 0 } else { 1 },
+        reserved0: 0,
+    };
+    let ret = unsafe {
+        ioctl(
+            dev.as_raw_fd(),
+            K3_AI_IOC_COMPLETE_NODE as c_ulong,
+            (&param as *const K3AiCompleteNodeParam) as usize,
+        )
+    };
+    if ret < 0 {
+        return Err(AiRuntimeErr::IoctlFailed);
+    }
+    Ok(())
 }

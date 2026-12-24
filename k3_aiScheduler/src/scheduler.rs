@@ -18,8 +18,8 @@ use crate::{K3SchedulerOps, kd_kring::TaskLink};
 use alloc::sync::Arc;
 use alloc::{collections::vec_deque::VecDeque, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
-use k3_aiUabi::AiGraphNode;
 use k3_aiUabi::error::SchedulerErr;
+use k3_aiUabi::{AiExecPath, AiGraphNode};
 use k3_kernel_backend::k3_run_kernel;
 use log::error;
 use ov_channels::{Message, Sender};
@@ -45,10 +45,14 @@ struct GraphState {
 struct GraphJob {
     /// 用户态提交时携带的 token，completion 时原样带回。
     user_token: u32,
+    /// 提交该图的进程 pid（DirectInline 派发与回报按 pid 归属）。
+    pid: u32,
     /// 按 node id 索引的节点副本；`None` 表示该 id 没有节点（正常不会出现）。
     nodes: Vec<Option<AiGraphNode>>,
     /// `succ[node_id]`：该节点的后继节点。
     succ: Vec<Vec<u32>>,
+    /// 每个节点的执行路径（按 node id 索引）。
+    exec_paths: Vec<AiExecPath>,
     /// 运行期状态。
     state: Mutex<GraphState>,
     /// completion 发送器，发出后置空，避免重复通知。
@@ -61,8 +65,21 @@ struct NodeTask {
     node_id: u32,
 }
 
-/// 全局节点级 ready 队列，所有 worker 共享。
+/// 全局节点级 ready 队列，所有 worker 共享（只放 KernelScheduled 节点）。
 static NODE_QUEUE: Mutex<VecDeque<NodeTask>> = Mutex::new(VecDeque::new());
+
+/// 一个已就绪、等待用户态执行线程来取的 DirectInline 节点。
+struct DirectTask {
+    pid: u32,
+    user_token: u32,
+    node_id: u32,
+}
+
+/// 就绪的 DirectInline 节点队列（照提交进程 pid 归属）。
+static DIRECT_QUEUE: Mutex<VecDeque<DirectTask>> = Mutex::new(VecDeque::new());
+
+/// 正在执行中的图：`(pid, user_token, job)`，供用户态回报完成时按 token 找回 job。
+static JOBS: Mutex<Vec<(u32, u32, Arc<GraphJob>)>> = Mutex::new(Vec::new());
 
 /// 启动 worker 用的平台操作对象（在第一次提交时保存，worker 用它的等待/唤醒接口）。
 static SCHED_OPS: Mutex<Option<Arc<dyn K3SchedulerOps>>> = Mutex::new(None);
@@ -122,6 +139,11 @@ impl GraphJob {
         let mut state = self.state.lock();
         self.notify(&mut state, false);
     }
+
+    /// 这张图是否已经回写过 completion。
+    fn is_notified(&self) -> bool {
+        self.state.lock().notified
+    }
 }
 
 /// 初始 ready 集合：所有入度为 0 的节点。
@@ -137,6 +159,37 @@ fn initial_ready(indegree: &[usize]) -> Vec<u32> {
 /// 取当前保存的平台操作对象。
 fn current_ops() -> Option<Arc<dyn K3SchedulerOps>> {
     SCHED_OPS.lock().clone()
+}
+
+/// 按执行路径派发就绪节点：KernelScheduled 进内核 worker 队列，DirectInline 进用户执行队列。
+fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
+    if ready.is_empty() {
+        return;
+    }
+    for node_id in ready {
+        let path = job.exec_paths[node_id as usize];
+        if path == AiExecPath::DIRECT_INLINE {
+            DIRECT_QUEUE.lock().push_back(DirectTask {
+                pid: job.pid,
+                user_token: job.user_token,
+                node_id,
+            });
+        } else {
+            NODE_QUEUE.lock().push_back(NodeTask {
+                job: job.clone(),
+                node_id,
+            });
+        }
+    }
+    if let Some(ops) = current_ops() {
+        ops.notify_workers();
+    }
+}
+
+/// 图结束后从注册表移除。
+fn unregister_job(job: &Arc<GraphJob>) {
+    let mut jobs = JOBS.lock();
+    jobs.retain(|(pid, token, _)| !(*pid == job.pid && *token == job.user_token));
 }
 
 /// 启动调度 worker（只启动一次）。
@@ -165,18 +218,25 @@ pub fn run_graph(
 
     let node_count = tasklink.ordered_nodes.len();
     let mut nodes: Vec<Option<AiGraphNode>> = vec![None; node_count];
+    let mut exec_paths = vec![AiExecPath::KERNEL_SCHEDULED; node_count];
     for node in tasklink.iter() {
         let id = node.node_id as usize;
         if id >= node_count {
             return Err(SchedulerErr::InvalidGraph);
         }
+        if !node.desc.exec_path.is_known() {
+            return Err(SchedulerErr::InvalidGraph);
+        }
         nodes[id] = Some(*node);
+        exec_paths[id] = node.desc.exec_path;
     }
 
     let job = Arc::new(GraphJob {
         user_token,
+        pid: tasklink.pid,
         nodes,
         succ: tasklink.succ.clone(),
+        exec_paths,
         state: Mutex::new(GraphState {
             remaining: tasklink.indegree.clone(),
             done: 0,
@@ -192,18 +252,11 @@ pub fn run_graph(
         return Ok(());
     }
 
-    // 收集所有入度为 0 的节点作为初始 ready 集合。
-    {
-        let mut queue = NODE_QUEUE.lock();
-        for node_id in initial_ready(&tasklink.indegree) {
-            queue.push_back(NodeTask {
-                job: job.clone(),
-                node_id,
-            });
-        }
-    }
+    // 注册到 JOBS，供用户态执行线程按 token 回报完成。
+    JOBS.lock().push((job.pid, job.user_token, job.clone()));
 
-    ops.notify_workers();
+    // 把所有入度为 0 的节点按执行路径派发。
+    dispatch_ready(&job, initial_ready(&tasklink.indegree));
 
     Ok(())
 }
@@ -234,6 +287,9 @@ fn execute_node(worker_id: usize, task: NodeTask) {
             node_id, job.user_token
         );
         job.fail();
+        if job.is_notified() {
+            unregister_job(&job);
+        }
         return;
     };
 
@@ -248,6 +304,9 @@ fn execute_node(worker_id: usize, task: NodeTask) {
             worker_id, node_id, ret
         );
         job.fail();
+        if job.is_notified() {
+            unregister_job(&job);
+        }
         return;
     }
 
@@ -256,22 +315,69 @@ fn execute_node(worker_id: usize, task: NodeTask) {
         worker_id, node_id
     );
 
-    // 推进后继依赖。新就绪的节点先入全局队列，再唤醒可能正在等待的 worker。
+    // 推进后继依赖，并按执行路径派发新就绪的节点。
     let newly_ready = job.complete_node(node_id);
-    if !newly_ready.is_empty() {
-        {
-            let mut queue = NODE_QUEUE.lock();
-            for next in newly_ready {
-                queue.push_back(NodeTask {
-                    job: job.clone(),
-                    node_id: next,
-                });
-            }
-        }
-        if let Some(ops) = current_ops() {
-            ops.notify_workers();
-        }
+    dispatch_ready(&job, newly_ready);
+
+    if job.is_notified() {
+        unregister_job(&job);
     }
+}
+
+/// 用户执行线程取一个就绪的 DirectInline 节点（按 pid 归属）。
+///
+/// 返回 `(user_token, node_id)`；没有就绪节点时返回 `None`。
+pub fn take_direct_ready(pid: u32) -> Option<(u32, u32)> {
+    let mut queue = DIRECT_QUEUE.lock();
+    let pos = queue.iter().position(|t| t.pid == pid)?;
+    let task = queue.remove(pos)?;
+    Some((task.user_token, task.node_id))
+}
+
+/// 当前 pid 是否有就绪的 DirectInline 节点（供阻塞等待的条件使用）。
+pub fn has_direct_ready(pid: u32) -> bool {
+    DIRECT_QUEUE.lock().iter().any(|t| t.pid == pid)
+}
+
+/// 用户执行线程回报一个 DirectInline 节点完成（`success=false` 表示失败）。
+pub fn complete_direct_node(
+    pid: u32,
+    user_token: u32,
+    node_id: u32,
+    success: bool,
+) -> Result<(), SchedulerErr> {
+    let job = {
+        let jobs = JOBS.lock();
+        jobs.iter()
+            .find(|(p, t, _)| *p == pid && *t == user_token)
+            .map(|(_, _, job)| job.clone())
+            .ok_or(SchedulerErr::InvalidGraph)?
+    };
+
+    if job
+        .nodes
+        .get(node_id as usize)
+        .and_then(|n| n.as_ref())
+        .is_none()
+    {
+        return Err(SchedulerErr::InvalidGraph);
+    }
+    if job.exec_paths.get(node_id as usize) != Some(&AiExecPath::DIRECT_INLINE) {
+        return Err(SchedulerErr::InvalidGraph);
+    }
+
+    if success {
+        let newly_ready = job.complete_node(node_id);
+        dispatch_ready(&job, newly_ready);
+    } else {
+        job.fail();
+    }
+
+    if job.is_notified() {
+        unregister_job(&job);
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -282,8 +388,10 @@ mod tests {
         let node_count = indegree.len();
         Arc::new(GraphJob {
             user_token: 7,
+            pid: 1,
             nodes: vec![None; node_count],
             succ,
+            exec_paths: vec![AiExecPath::KERNEL_SCHEDULED; node_count],
             state: Mutex::new(GraphState {
                 remaining: indegree,
                 done: 0,
