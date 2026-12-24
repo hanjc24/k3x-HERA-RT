@@ -5,6 +5,7 @@
 //! - `/dev/k3_airunner` 的 `BUILD_CHANNEL` 负责让内核验证并保活这块共享区
 //! - graph submit 仍然走单独的 ioctl
 
+use std::collections::VecDeque;
 use std::{
     fs::{File, OpenOptions},
     io,
@@ -64,6 +65,32 @@ impl UringChannel {
 // 当前进程先只允许建立一个 channel，共享区一直保留到进程退出。
 lazy_static! {
     static ref CHANNEL_MEMORY: Mutex<Option<Arc<MmapMemory>>> = Mutex::new(None);
+    /// 已被某个 `wait_graph_complete` 读到、但属于其它 token 的 completion。
+    /// 留着等对应等待者来取，避免多个图同时在飞时丢通知。
+    static ref PENDING_COMPLETIONS: Mutex<VecDeque<(u32, u32)>> = Mutex::new(VecDeque::new());
+}
+
+/// 从一条 completion 消息里解析 `(token, status)`。
+fn completion_from_message(msg: &Message) -> Option<(u32, u32)> {
+    if let Some(token) = msg.as_notification() {
+        return Some((token, 0));
+    }
+    let payload = msg.as_data()?;
+    if payload.len() < 8 {
+        return None;
+    }
+    let token = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    let status = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    Some((token, status))
+}
+
+/// 取走已经缓存的某个 token 的 completion。
+fn take_pending_completion(user_token: u32) -> Option<u32> {
+    let mut pending = PENDING_COMPLETIONS
+        .lock()
+        .expect("pending completion mutex poisoned");
+    let pos = pending.iter().position(|(token, _)| *token == user_token)?;
+    pending.remove(pos).map(|(_, status)| status)
 }
 
 unsafe extern "C" {
@@ -291,24 +318,32 @@ pub fn wait_graph_complete_timeout(
 
     let deadline = Instant::now() + timeout;
     loop {
+        // 先看有没有之前被别的等待者缓存下来的 completion。
+        if let Some(status) = take_pending_completion(graph_entry.user_token) {
+            return if status == 0 {
+                Ok(())
+            } else {
+                Err(AiRuntimeErr::ExecutionFailed)
+            };
+        }
+
         // 一次把 ring 里现有的消息都看一遍，避免每条通知都睡一次。
         while let Some(msg) = reciver.try_recv() {
-            // 旧协议：Notification 只带 token（默认成功）。
-            if msg.as_notification() == Some(graph_entry.user_token) {
-                return Ok(());
+            let Some((token, status)) = completion_from_message(&msg) else {
+                continue;
+            };
+            if token == graph_entry.user_token {
+                return if status == 0 {
+                    Ok(())
+                } else {
+                    Err(AiRuntimeErr::ExecutionFailed)
+                };
             }
-            // 新协议：Data 消息携带 token + status（status != 0 表示图执行失败）。
-            if let Some(payload) = msg.as_data().filter(|p| p.len() >= 8) {
-                let token = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                if token == graph_entry.user_token {
-                    let status = u32::from_le_bytes(payload[4..8].try_into().unwrap());
-                    return if status == 0 {
-                        Ok(())
-                    } else {
-                        Err(AiRuntimeErr::ExecutionFailed)
-                    };
-                }
-            }
+            // 其它图的 completion：缓存起来，别丢。
+            PENDING_COMPLETIONS
+                .lock()
+                .expect("pending completion mutex poisoned")
+                .push_back((token, status));
         }
 
         let now = Instant::now();
