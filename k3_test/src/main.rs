@@ -11,7 +11,7 @@ use k3_aiRuntime::fronted::{
     AiDtype, AiExecPath, AiGraphBlob, AiGraphNodeId, AiKernelDesc, AiTargetHint, GraphManager,
     MatMulAttr, Tensor, TensorManager,
     error::AiRuntimeErr,
-    executor::{ExecutorPolicy, shutdown_executors, spawn_executors},
+    executor::{ExecutorPolicy, current_thread_cpus, shutdown_executors, spawn_executors_on},
     kd_uring::{
         build_channel, start_executors, stop_executors, submit_graph, take_ready_block,
         wait_graph_complete, wait_graph_complete_timeout,
@@ -157,6 +157,22 @@ fn build_di_dag(
     }
     let blob = graph.freeze().expect("freeze di graph failed");
     (blob, join_out, keep, specs)
+}
+
+/// 给执行器挑选 CPU：QEMU 上内核 worker 被绑到 0..3，尽量把执行器放到 4 及以后。
+fn pick_executor_cpus(count: usize) -> Vec<usize> {
+    let available = current_thread_cpus();
+    if available.is_empty() {
+        return Vec::new();
+    }
+    // 实验：先用已知能调度的前 4 个 CPU（QEMU 上 CPU4+ 疑似唤醒异常）。
+    let preferred: Vec<usize> = available.iter().copied().filter(|cpu| *cpu < 4).collect();
+    let pool = if preferred.len() >= count {
+        preferred
+    } else {
+        available
+    };
+    (0..count).map(|i| pool[i % pool.len()]).collect()
 }
 
 fn main() {
@@ -545,12 +561,14 @@ fn main() {
             }
         }
     };
-    let di_handles = spawn_executors(
+    let di_cpus = pick_executor_cpus(4);
+    let di_handles = spawn_executors_on(
         &main_dev,
         4,
         ExecutorPolicy::multi_thread(),
         di_stop.clone(),
         di_run,
+        &di_cpus,
     )
     .expect("spawn executors failed");
 
@@ -577,7 +595,12 @@ fn main() {
         Err(e) => println!("DI graph execute fail with err {}", e),
     }
 
-    let _di_stats = shutdown_executors(&main_dev, &di_stop, di_handles);
+    let di_stats = shutdown_executors(&main_dev, &di_stop, di_handles);
+    let di_pinned: Vec<usize> = di_stats.iter().filter_map(|s| s.pinned_cpu).collect();
+    println!(
+        "k3_test: DirectInline executors pinned to cpus = {:?}",
+        di_pinned
+    );
 
     // ── 第五部分：DirectInline 节点超时回收 ───────────────────────────────
     //
@@ -743,12 +766,14 @@ fn main() {
             }
         }
     };
-    let bt_handles = spawn_executors(
+    let bt_cpus = pick_executor_cpus(1);
+    let bt_handles = spawn_executors_on(
         &main_dev,
         1,
         ExecutorPolicy::single_thread(),
         bt_stop.clone(),
         bt_run,
+        &bt_cpus,
     )
     .expect("spawn executors failed");
 
@@ -798,12 +823,14 @@ fn main() {
             }
         }
     };
-    let st_handles = spawn_executors(
+    let st_cpus = pick_executor_cpus(4);
+    let st_handles = spawn_executors_on(
         &main_dev,
         4,
         ExecutorPolicy::multi_thread(),
         st_stop.clone(),
         st_run,
+        &st_cpus,
     )
     .expect("spawn stability executors failed");
     let mut st_ok = 0u32;
@@ -829,11 +856,15 @@ fn main() {
     let st_stats = shutdown_executors(&main_dev, &st_stop, st_handles);
     let st_nodes: u64 = st_stats.iter().map(|s| s.nodes).sum();
     println!(
-        "k3_test: stability repeated-token {} ({}/{}), direct nodes = {}",
+        "k3_test: stability repeated-token {} ({}/{}), direct nodes = {}, pinned cpus = {:?}",
         if st_ok == STAB_ITERS { "PASS" } else { "FAIL" },
         st_ok,
         STAB_ITERS,
-        st_nodes
+        st_nodes,
+        st_stats
+            .iter()
+            .filter_map(|s| s.pinned_cpu)
+            .collect::<Vec<_>>()
     );
 
     // ── 第八部分：稳定性 —— 两张图同时在飞，先等后提交的那张 ───────────────
@@ -864,12 +895,14 @@ fn main() {
             }
         }
     };
-    let s2_handles = spawn_executors(
+    let s2_cpus = pick_executor_cpus(4);
+    let s2_handles = spawn_executors_on(
         &main_dev,
         4,
         ExecutorPolicy::multi_thread(),
         s2_stop.clone(),
         s2_run,
+        &s2_cpus,
     )
     .expect("spawn stability executors failed");
     let s2_entry_a = s2_blob_a.submit_entry(STAB2_A);
@@ -886,11 +919,197 @@ fn main() {
         && s2_join_a.as_f32_slice().iter().all(|v| *v == s2_expect)
         && s2_join_b.as_f32_slice().iter().all(|v| *v == s2_expect);
     println!(
-        "k3_test: stability two-in-flight {} (A={:?}, B={:?}), direct nodes = {}",
+        "k3_test: stability two-in-flight {} (A={:?}, B={:?}), direct nodes = {}, pinned cpus = {:?}",
         if s2_ok { "PASS" } else { "FAIL" },
         s2_res_a,
         s2_res_b,
-        s2_nodes
+        s2_nodes,
+        s2_stats
+            .iter()
+            .filter_map(|s| s.pinned_cpu)
+            .collect::<Vec<_>>()
+    );
+
+    // ── 第九部分：关键路径优先级（执行顺序验证）─────────────────────────────
+    //
+    // node0 有一条后继 node2（关键路径长），node1 是独立 sink。
+    // 初始就绪 {0,1}，优先级 node0=2 > node1=1；单线程逐节点执行应严格按 0,1,2。
+    const PRIO_TOKEN: u32 = 0x7001;
+    const PRIO_N: u32 = 8;
+    let prio_mgr = TensorManager::new();
+    let mut prio_graph = GraphManager::new();
+    let mut _prio_keep: Vec<Tensor> = Vec::new();
+    let mut prio_specs: HashMap<(u32, u32), (usize, usize, usize, u32, u32, u32)> = HashMap::new();
+
+    // node0: lhs0 @ rhs0 -> tmp0
+    let mut p_lhs0 = prio_mgr
+        .alloc_tensor(AiDtype::F32, &[PRIO_N, PRIO_N])
+        .expect("alloc prio lhs0 failed");
+    let mut p_rhs0 = prio_mgr
+        .alloc_tensor(AiDtype::F32, &[PRIO_N, PRIO_N])
+        .expect("alloc prio rhs0 failed");
+    for value in p_lhs0.as_f32_mut_slice() {
+        *value = 1.0;
+    }
+    for value in p_rhs0.as_f32_mut_slice() {
+        *value = 1.0;
+    }
+    let p_tmp0 = prio_mgr
+        .alloc_tensor(AiDtype::F32, &[PRIO_N, PRIO_N])
+        .expect("alloc prio tmp0 failed");
+    let mut p_desc0 = AiKernelDesc::new(
+        &mm_attr(PRIO_N, PRIO_N, PRIO_N),
+        AiTargetHint::PREFER_CPU,
+        2,
+        1,
+        &[p_lhs0.desc(), p_rhs0.desc(), p_tmp0.desc()],
+    );
+    p_desc0.exec_path = AiExecPath::DIRECT_INLINE;
+    let p_id0 = prio_graph
+        .push_kernel_no_depend(p_desc0)
+        .expect("push prio node0 failed");
+    prio_specs.insert(
+        (PRIO_TOKEN, p_id0.0),
+        (
+            p_lhs0.as_f32_slice().as_ptr() as usize,
+            p_rhs0.as_f32_slice().as_ptr() as usize,
+            p_tmp0.as_f32_slice().as_ptr() as usize,
+            PRIO_N,
+            PRIO_N,
+            PRIO_N,
+        ),
+    );
+    _prio_keep.push(p_lhs0);
+    _prio_keep.push(p_rhs0);
+
+    // node1: 独立 sink
+    let mut p_lhs1 = prio_mgr
+        .alloc_tensor(AiDtype::F32, &[PRIO_N, PRIO_N])
+        .expect("alloc prio lhs1 failed");
+    let mut p_rhs1 = prio_mgr
+        .alloc_tensor(AiDtype::F32, &[PRIO_N, PRIO_N])
+        .expect("alloc prio rhs1 failed");
+    for value in p_lhs1.as_f32_mut_slice() {
+        *value = 1.0;
+    }
+    for value in p_rhs1.as_f32_mut_slice() {
+        *value = 1.0;
+    }
+    let p_out1 = prio_mgr
+        .alloc_tensor(AiDtype::F32, &[PRIO_N, PRIO_N])
+        .expect("alloc prio out1 failed");
+    let mut p_desc1 = AiKernelDesc::new(
+        &mm_attr(PRIO_N, PRIO_N, PRIO_N),
+        AiTargetHint::PREFER_CPU,
+        2,
+        1,
+        &[p_lhs1.desc(), p_rhs1.desc(), p_out1.desc()],
+    );
+    p_desc1.exec_path = AiExecPath::DIRECT_INLINE;
+    let p_id1 = prio_graph
+        .push_kernel_no_depend(p_desc1)
+        .expect("push prio node1 failed");
+    prio_specs.insert(
+        (PRIO_TOKEN, p_id1.0),
+        (
+            p_lhs1.as_f32_slice().as_ptr() as usize,
+            p_rhs1.as_f32_slice().as_ptr() as usize,
+            p_out1.as_f32_slice().as_ptr() as usize,
+            PRIO_N,
+            PRIO_N,
+            PRIO_N,
+        ),
+    );
+    _prio_keep.push(p_lhs1);
+    _prio_keep.push(p_rhs1);
+
+    // node2: tmp0 @ rhs2 -> out2，依赖 node0
+    let mut p_rhs2 = prio_mgr
+        .alloc_tensor(AiDtype::F32, &[PRIO_N, PRIO_N])
+        .expect("alloc prio rhs2 failed");
+    for value in p_rhs2.as_f32_mut_slice() {
+        *value = 1.0;
+    }
+    let p_out2 = prio_mgr
+        .alloc_tensor(AiDtype::F32, &[PRIO_N, PRIO_N])
+        .expect("alloc prio out2 failed");
+    let mut p_desc2 = AiKernelDesc::new(
+        &mm_attr(PRIO_N, PRIO_N, PRIO_N),
+        AiTargetHint::PREFER_CPU,
+        2,
+        1,
+        &[p_tmp0.desc(), p_rhs2.desc(), p_out2.desc()],
+    );
+    p_desc2.exec_path = AiExecPath::DIRECT_INLINE;
+    let p_id2 = prio_graph
+        .push_kernel_depend(p_id0, p_desc2)
+        .expect("push prio node2 failed");
+    prio_specs.insert(
+        (PRIO_TOKEN, p_id2.0),
+        (
+            p_tmp0.as_f32_slice().as_ptr() as usize,
+            p_rhs2.as_f32_slice().as_ptr() as usize,
+            p_out2.as_f32_slice().as_ptr() as usize,
+            PRIO_N,
+            PRIO_N,
+            PRIO_N,
+        ),
+    );
+    _prio_keep.push(p_rhs2);
+
+    let prio_blob = prio_graph.freeze().expect("freeze prio graph failed");
+    let prio_entry = prio_blob.submit_entry(PRIO_TOKEN);
+    let prio_order = Arc::new(Mutex::new(Vec::new()));
+    let prio_stop = Arc::new(AtomicBool::new(false));
+    let prio_specs = Arc::new(Mutex::new(prio_specs));
+    let prio_run = {
+        let specs = prio_specs.clone();
+        let order = prio_order.clone();
+        move |token: u32, node_id: u32| -> bool {
+            if token != PRIO_TOKEN {
+                return true;
+            }
+            order.lock().unwrap().push(node_id);
+            let spec = specs.lock().unwrap().get(&(token, node_id)).copied();
+            if let Some((l, r, o, m, n, k)) = spec {
+                di_matmul(l as *const f32, r as *const f32, o as *mut f32, m, n, k);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    let prio_cpus = pick_executor_cpus(1);
+    let prio_handles = spawn_executors_on(
+        &main_dev,
+        1,
+        ExecutorPolicy::single_thread().with_max_batch(1),
+        prio_stop.clone(),
+        prio_run,
+        &prio_cpus,
+    )
+    .expect("spawn prio executors failed");
+    submit_graph(&channel, &prio_entry).expect("submit prio graph failed");
+    let prio_res = wait_graph_complete_timeout(&prio_entry, &channel, Duration::from_secs(10));
+    let _prio_stats = shutdown_executors(&main_dev, &prio_stop, prio_handles);
+    let prio_order = prio_order.lock().unwrap().clone();
+    let prio_expect = vec![p_id0.0, p_id1.0, p_id2.0];
+    let prio_values_ok = prio_res.is_ok()
+        && p_tmp0.as_f32_slice().iter().all(|v| *v == PRIO_N as f32)
+        && p_out1.as_f32_slice().iter().all(|v| *v == PRIO_N as f32)
+        && p_out2
+            .as_f32_slice()
+            .iter()
+            .all(|v| *v == (PRIO_N * PRIO_N) as f32);
+    println!(
+        "k3_test: critical-path priority {} (order = {:?}, expect = {:?})",
+        if prio_values_ok && prio_order == prio_expect {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        prio_order,
+        prio_expect
     );
 
     println!("continue , current avoid kernel access user addr");
