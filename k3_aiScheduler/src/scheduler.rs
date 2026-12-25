@@ -53,6 +53,8 @@ struct GraphJob {
     succ: Vec<Vec<u32>>,
     /// 每个节点的执行路径（按 node id 索引）。
     exec_paths: Vec<AiExecPath>,
+    /// 每个节点的关键路径长度（节点数），越大越优先派发。
+    priority: Vec<u32>,
     /// 运行期状态。
     state: Mutex<GraphState>,
     /// completion 发送器，发出后置空，避免重复通知。
@@ -63,16 +65,21 @@ struct GraphJob {
 struct NodeTask {
     job: Arc<GraphJob>,
     node_id: u32,
+    /// 关键路径长度（越大越先执行）。
+    priority: u32,
 }
 
 /// 全局节点级 ready 队列，所有 worker 共享（只放 KernelScheduled 节点）。
-static NODE_QUEUE: Mutex<VecDeque<NodeTask>> = Mutex::new(VecDeque::new());
+/// 用 Vec 保存，出队时按 priority 取最大（同优先级按入队先后）。
+static NODE_QUEUE: Mutex<Vec<NodeTask>> = Mutex::new(Vec::new());
 
 /// 一个已就绪、等待用户态执行线程来取的 DirectInline 节点。
 struct DirectTask {
     pid: u32,
     user_token: u32,
     node_id: u32,
+    /// 关键路径长度（越大越先派发）。
+    priority: u32,
     /// 该节点允许的最晚完成时刻（单调纳秒；0 表示不设超时）。
     deadline_ns: u64,
 }
@@ -86,7 +93,8 @@ struct InFlight {
 }
 
 /// 就绪的 DirectInline 节点队列（照提交进程 pid 归属）。
-static DIRECT_QUEUE: Mutex<VecDeque<DirectTask>> = Mutex::new(VecDeque::new());
+/// 出队时按 priority 取最大（同优先级按入队先后）。
+static DIRECT_QUEUE: Mutex<Vec<DirectTask>> = Mutex::new(Vec::new());
 
 /// 已被用户线程取走、尚未回报完成的 DirectInline 节点。
 static INFLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
@@ -178,12 +186,63 @@ fn current_ops() -> Option<Arc<dyn K3SchedulerOps>> {
     SCHED_OPS.lock().clone()
 }
 
-/// 对一批就绪节点排序：后继更多的节点优先（更快解锁后续节点），同数按 node_id。
+/// 计算每个节点的关键路径长度（从该节点到任一 sink 的最长路径，按节点数计）。
+///
+/// `priority[node] = 1 + max(priority[succ])`，sink 为 1。用 Kahn 拓扑序反向 DP；
+/// 有环则返回 InvalidGraph。
+fn compute_priority(succ: &[Vec<u32>]) -> Result<Vec<u32>, SchedulerErr> {
+    let n = succ.len();
+    let mut indegree = vec![0usize; n];
+    for edges in succ {
+        for &to in edges {
+            let to = to as usize;
+            if to >= n {
+                return Err(SchedulerErr::InvalidGraph);
+            }
+            indegree[to] += 1;
+        }
+    }
+
+    let mut queue: VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(node, _)| node)
+        .collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(node) = queue.pop_front() {
+        order.push(node);
+        for &to in &succ[node] {
+            let to = to as usize;
+            indegree[to] -= 1;
+            if indegree[to] == 0 {
+                queue.push_back(to);
+            }
+        }
+    }
+    if order.len() != n {
+        return Err(SchedulerErr::InvalidGraph);
+    }
+
+    let mut priority = vec![0u32; n];
+    for &node in order.iter().rev() {
+        let mut depth = 1u32;
+        for &to in &succ[node] {
+            depth = depth.max(priority[to as usize].saturating_add(1));
+        }
+        priority[node] = depth;
+    }
+    Ok(priority)
+}
+
+/// 对一批就绪节点排序：关键路径长度大的优先；同长度按后继数、node_id。
 fn order_ready(job: &GraphJob, mut ready: Vec<u32>) -> Vec<u32> {
     ready.sort_by(|&a, &b| {
+        let pa = job.priority.get(a as usize).copied().unwrap_or(0);
+        let pb = job.priority.get(b as usize).copied().unwrap_or(0);
         let sa = job.succ.get(a as usize).map_or(0, |s| s.len());
         let sb = job.succ.get(b as usize).map_or(0, |s| s.len());
-        sb.cmp(&sa).then(a.cmp(&b))
+        pb.cmp(&pa).then(sb.cmp(&sa)).then(a.cmp(&b))
     });
     ready
 }
@@ -199,17 +258,20 @@ fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
         .unwrap_or(0);
     for node_id in order_ready(job, ready) {
         let path = job.exec_paths[node_id as usize];
+        let priority = job.priority.get(node_id as usize).copied().unwrap_or(0);
         if path == AiExecPath::DIRECT_INLINE {
-            DIRECT_QUEUE.lock().push_back(DirectTask {
+            DIRECT_QUEUE.lock().push(DirectTask {
                 pid: job.pid,
                 user_token: job.user_token,
                 node_id,
+                priority,
                 deadline_ns,
             });
         } else {
-            NODE_QUEUE.lock().push_back(NodeTask {
+            NODE_QUEUE.lock().push(NodeTask {
                 job: job.clone(),
                 node_id,
+                priority,
             });
         }
     }
@@ -263,12 +325,14 @@ pub fn run_graph(
         exec_paths[id] = node.desc.exec_path;
     }
 
+    let priority = compute_priority(&tasklink.succ)?;
     let job = Arc::new(GraphJob {
         user_token,
         pid: tasklink.pid,
         nodes,
         succ: tasklink.succ.clone(),
         exec_paths,
+        priority,
         state: Mutex::new(GraphState {
             remaining: tasklink.indegree.clone(),
             done: 0,
@@ -307,10 +371,21 @@ pub fn run_graph(
     Ok(())
 }
 
+/// 从内核 ready 队列取优先级最高的任务（同优先级按入队先后）。
+fn pop_kernel_task() -> Option<NodeTask> {
+    let mut queue = NODE_QUEUE.lock();
+    let pos = queue
+        .iter()
+        .enumerate()
+        .max_by_key(|(i, task)| (task.priority, core::cmp::Reverse(*i)))
+        .map(|(i, _)| i)?;
+    Some(queue.remove(pos))
+}
+
 /// 常驻 worker：不断从全局 ready 队列取节点执行。
 pub fn worker(worker_id: usize) {
     loop {
-        let task = NODE_QUEUE.lock().pop_front();
+        let task = pop_kernel_task();
         match task {
             Some(task) => execute_node(worker_id, task),
             // 队列为空：阻塞等待新节点入队，不再空转占用 CPU。
@@ -448,15 +523,18 @@ pub fn take_direct_ready_batch(pid: u32, max: usize) -> Vec<(u32, u32)> {
     let mut tasks = Vec::new();
     {
         let mut queue = DIRECT_QUEUE.lock();
-        let mut i = 0;
-        while i < queue.len() && tasks.len() < max {
-            if queue[i].pid == pid {
-                if let Some(task) = queue.remove(i) {
-                    tasks.push(task);
-                }
-            } else {
-                i += 1;
-            }
+        while tasks.len() < max {
+            // 该 pid 下优先级最高者；同优先级取最早入队的（Reverse(index) 取 max）。
+            let pos = queue
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| task.pid == pid)
+                .max_by_key(|(i, task)| (task.priority, core::cmp::Reverse(*i)))
+                .map(|(i, _)| i);
+            let Some(pos) = pos else {
+                break;
+            };
+            tasks.push(queue.remove(pos));
         }
     }
 
@@ -546,12 +624,14 @@ mod tests {
 
     fn job_with(indegree: Vec<usize>, succ: Vec<Vec<u32>>) -> Arc<GraphJob> {
         let node_count = indegree.len();
+        let priority = compute_priority(&succ).expect("test graph should be a DAG");
         Arc::new(GraphJob {
             user_token: 7,
             pid: 1,
             nodes: vec![None; node_count],
             succ,
             exec_paths: vec![AiExecPath::KERNEL_SCHEDULED; node_count],
+            priority,
             state: Mutex::new(GraphState {
                 remaining: indegree,
                 done: 0,
@@ -567,6 +647,26 @@ mod tests {
         let job = job_with(vec![0, 0, 2, 2], vec![vec![2, 3], vec![2], vec![], vec![]]);
         let ordered = order_ready(&job, vec![2, 1, 3, 0]);
         assert_eq!(ordered, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn critical_path_priority_prefers_longer_chain() {
+        // 0 -> 4 -> 5（长链）；1 -> 2,3（两条短链）。
+        // priority: 0=3, 4=2, 1=2, 2=1, 3=1, 5=1
+        let succ = vec![vec![4], vec![2, 3], vec![], vec![], vec![5], vec![]];
+        let priority = compute_priority(&succ).unwrap();
+        assert_eq!(priority, vec![3, 2, 1, 1, 2, 1]);
+    }
+
+    #[test]
+    fn order_ready_prefers_longer_critical_path() {
+        // 1 后继更多（2 个）但路径短；0 后继少但关键路径长，应优先。
+        let job = job_with(
+            vec![0, 0, 2, 1, 1, 1],
+            vec![vec![4], vec![2, 3], vec![], vec![], vec![5], vec![]],
+        );
+        let ordered = order_ready(&job, vec![1, 0]);
+        assert_eq!(ordered, vec![0, 1]);
     }
 
     #[test]
