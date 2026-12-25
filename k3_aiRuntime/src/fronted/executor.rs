@@ -21,6 +21,43 @@ use k3_aiUabi::error::AiRuntimeErr;
 
 use super::kd_uring::{node_step, start_executors, stop_executors};
 
+/// 当前进程可运行的 CPU 列表（通过 `sched_getaffinity` 读取）。
+pub fn current_thread_cpus() -> Vec<usize> {
+    let mut mask = [0u8; 128];
+    let ret = unsafe { sched_getaffinity(0, mask.len(), mask.as_mut_ptr()) };
+    if ret < 0 {
+        return Vec::new();
+    }
+    let mut cpus = Vec::new();
+    for (byte_index, byte) in mask.iter().enumerate() {
+        for bit in 0..8 {
+            if byte & (1 << bit) != 0 {
+                cpus.push(byte_index * 8 + bit);
+            }
+        }
+    }
+    cpus
+}
+
+/// 把当前线程绑定到单个 CPU。用于把执行线程分散到不同核上（QEMU 上可跑多核并行）。
+pub fn set_current_thread_affinity(cpu: usize) -> Result<(), AiRuntimeErr> {
+    if cpu >= 1024 {
+        return Err(AiRuntimeErr::IoctlFailed);
+    }
+    let mut mask = [0u8; 128];
+    mask[cpu / 8] = 1 << (cpu % 8);
+    let ret = unsafe { sched_setaffinity(0, mask.len(), mask.as_ptr()) };
+    if ret < 0 {
+        return Err(AiRuntimeErr::IoctlFailed);
+    }
+    Ok(())
+}
+
+unsafe extern "C" {
+    fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u8) -> i32;
+    fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8) -> i32;
+}
+
 /// DirectInline 执行器的批量策略。
 #[derive(Clone, Copy, Debug)]
 pub struct ExecutorPolicy {
@@ -73,6 +110,8 @@ pub struct ExecutorStats {
     pub steps: u64,
     /// 执行过的节点数。
     pub nodes: u64,
+    /// 实际绑定成功的 CPU（未要求绑核或绑核失败时为 `None`）。
+    pub pinned_cpu: Option<usize>,
 }
 
 /// 运行一个 DirectInline 执行循环，直到收到停止（`stopped` 置位并被
@@ -150,19 +189,50 @@ pub fn spawn_executors<F>(
 where
     F: Fn(u32, u32) -> bool + Send + Sync + 'static,
 {
+    spawn_executors_on(dev, threads, policy, stopped, run_node, &[])
+}
+
+/// 与 [`spawn_executors`] 相同，但把第 `i` 个执行线程绑定到 `cpus[i]`（若提供）。
+///
+/// 绑核失败不会中止启动，线程仍在原 CPU 集合上运行（`ExecutorStats::pinned_cpu`
+/// 会反映实际结果）。
+pub fn spawn_executors_on<F>(
+    dev: &File,
+    threads: usize,
+    policy: ExecutorPolicy,
+    stopped: Arc<AtomicBool>,
+    run_node: F,
+    cpus: &[usize],
+) -> Result<Vec<JoinHandle<ExecutorStats>>, AiRuntimeErr>
+where
+    F: Fn(u32, u32) -> bool + Send + Sync + 'static,
+{
     start_executors(dev)?;
     let run_node: Arc<dyn Fn(u32, u32) -> bool + Send + Sync> = Arc::new(run_node);
     let mut handles = Vec::with_capacity(threads);
-    for _ in 0..threads {
+    for (index, cpu) in (0..threads).map(|i| (i, cpus.get(i).copied())) {
         let dev = dev
             .try_clone()
             .map_err(|_| AiRuntimeErr::DeviceOpenFailed)?;
         let stopped = stopped.clone();
         let run_node = run_node.clone();
         handles.push(std::thread::spawn(move || {
-            run_executor(&dev, &stopped, policy, move |token, node_id| {
+            let pinned_cpu = match cpu {
+                Some(cpu) => {
+                    let _ = set_current_thread_affinity(cpu);
+                    if current_thread_cpus() == vec![cpu] {
+                        Some(cpu)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            let mut stats = run_executor(&dev, &stopped, policy, move |token, node_id| {
                 run_node(token, node_id)
-            })
+            });
+            stats.pinned_cpu = pinned_cpu;
+            stats
         }));
     }
     Ok(handles)

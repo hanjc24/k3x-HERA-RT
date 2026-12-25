@@ -10,7 +10,8 @@ pub mod tensormanager;
 // ── 从 k3_aiUabi 重导出 ──────────────────────────────────────────
 
 pub use executor::{
-    ExecutorPolicy, ExecutorStats, run_executor, shutdown_executors, spawn_executors,
+    ExecutorPolicy, ExecutorStats, current_thread_cpus, run_executor, set_current_thread_affinity,
+    shutdown_executors, spawn_executors, spawn_executors_on,
 };
 pub use k3_aiUabi::*;
 pub use tensormanager::{Tensor, TensorManager};
