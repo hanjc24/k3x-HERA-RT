@@ -454,14 +454,13 @@ fn find_job(pid: u32, user_token: u32) -> Option<Arc<GraphJob>> {
 }
 
 /// 让一张图按失败结束，并清理它残留的 DirectInline 任务 / in-flight 记录。
-fn fail_job(pid: u32, user_token: u32) {
-    if let Some(job) = find_job(pid, user_token) {
-        if !job.is_notified() {
-            job.fail();
-        }
-        if job.is_notified() {
-            unregister_job(&job);
-        }
+fn fail_job(job: &Arc<GraphJob>) {
+    let (pid, user_token) = (job.pid, job.user_token);
+    // A snapshot may outlive its token. Keep the registry stable until old
+    // queue entries are removed, before publishing the failure to the caller.
+    let jobs = JOBS.lock();
+    if !jobs.iter().any(|(_, _, current)| Arc::ptr_eq(current, job)) {
+        return;
     }
     DIRECT_QUEUE
         .lock()
@@ -469,6 +468,9 @@ fn fail_job(pid: u32, user_token: u32) {
     INFLIGHT
         .lock()
         .retain(|t| !(t.pid == pid && t.user_token == user_token));
+    drop(jobs);
+    job.fail();
+    unregister_job(job);
 }
 
 /// 回收超时 / 进程已退出的图。由内核周期调用（约 50ms 一次）。
@@ -476,16 +478,12 @@ fn fail_job(pid: u32, user_token: u32) {
 /// - 图所属进程已不存在 → 按失败结束；
 /// - DirectInline 节点超时（排队中或执行中）→ 整张图按失败结束并清理残留任务。
 pub fn reap(now_ns: u64, pid_alive: &dyn Fn(u32) -> bool) {
-    // 1) 进程已经退出的图
-    let dead_jobs: Vec<(u32, u32)> = {
-        let jobs = JOBS.lock();
-        jobs.iter()
-            .filter(|(pid, _, _)| !pid_alive(*pid))
-            .map(|(pid, token, _)| (*pid, *token))
-            .collect()
-    };
-    for (pid, token) in dead_jobs {
-        fail_job(pid, token);
+    // Never invoke platform process lookup while holding the registry lock.
+    let snapshot = JOBS.lock().clone();
+    for (pid, _, job) in &snapshot {
+        if !pid_alive(*pid) {
+            fail_job(job);
+        }
     }
 
     // 2) 排队中 / 执行中超时的 DirectInline 节点
@@ -508,8 +506,10 @@ pub fn reap(now_ns: u64, pid_alive: &dyn Fn(u32) -> bool) {
     }
     expired.sort_unstable();
     expired.dedup();
-    for (pid, token) in expired {
-        fail_job(pid, token);
+    for (pid, token, job) in snapshot {
+        if expired.binary_search(&(pid, token)).is_ok() {
+            fail_job(&job);
+        }
     }
 }
 
@@ -579,13 +579,7 @@ pub fn complete_direct_node(
     node_id: u32,
     success: bool,
 ) -> Result<(), SchedulerErr> {
-    let job = {
-        let jobs = JOBS.lock();
-        jobs.iter()
-            .find(|(p, t, _)| *p == pid && *t == user_token)
-            .map(|(_, _, job)| job.clone())
-            .ok_or(SchedulerErr::InvalidGraph)?
-    };
+    let job = find_job(pid, user_token).ok_or(SchedulerErr::InvalidGraph)?;
 
     // 节点已经被用户线程取走并开始执行：从 INFLIGHT 中移除。
     INFLIGHT
@@ -639,6 +633,25 @@ mod tests {
             }),
             complete_sender: Mutex::new(None),
         })
+    }
+
+    #[test]
+    fn reap_checks_liveness_unlocked_and_skips_reused_token() {
+        let old = job_with(vec![0], vec![vec![]]);
+        let new = job_with(vec![0], vec![vec![]]);
+        JOBS.lock().push((old.pid, old.user_token, old.clone()));
+        reap(0, &|pid| {
+            assert_eq!(pid, old.pid);
+            let mut jobs = JOBS.try_lock().expect("pid lookup under JOBS");
+            let entry = jobs.iter_mut().find(|e| Arc::ptr_eq(&e.2, &old)).unwrap();
+            entry.2 = new.clone();
+            false
+        });
+        assert!(!new.is_notified());
+        assert!(find_job(new.pid, new.user_token).is_some());
+        reap(0, &|_| false);
+        assert!(new.is_notified());
+        assert!(find_job(new.pid, new.user_token).is_none());
     }
 
     #[test]
