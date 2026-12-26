@@ -36,7 +36,11 @@ pub struct K3AiChannelBuildParam {
     pub channel_count: u32,
     pub flags: u32,
     pub owner_pid: u32,
+    pub reserved0: u32,
+    pub reserved1: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<K3AiChannelBuildParam>() == 40);
 
 // 用户态保存下来的共享区句柄。
 // `memory` 持有这段 mmap，避免 build_channel 返回后就丢失。
@@ -193,6 +197,8 @@ pub fn build_channel() -> Result<UringChannel, AiRuntimeErr> {
         channel_count: K3_CHANNEL_COUNT as u32,
         flags: 0,
         owner_pid: 0,
+        reserved0: 0,
+        reserved1: 0,
     };
 
     let ret = unsafe {

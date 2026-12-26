@@ -7,7 +7,7 @@ use std::sync::RwLock;
 // Root IDs alternate preferences; D2's final barrier is deliberately neutral.
 pub fn mixed_hint(id: usize) -> AiTargetHint {
     match id {
-        64 => AiTargetHint::PREFER_CPU,
+        i if i == 64 || (crate::MATMUL && i == crate::gemm::ROOTS) => AiTargetHint::PREFER_CPU,
         0..64 if id.is_multiple_of(2) => AiTargetHint::PREFER_A100,
         0..64 => AiTargetHint::PREFER_X100,
         _ => panic!("invalid mixed D2 node"),
@@ -132,12 +132,34 @@ struct Op {
 // process memory suffices because all descriptors are DIRECT_INLINE only.
 pub struct Slot {
     pub blob: AiGraphBlob,
+    pub net: Option<crate::mlp::Network>,
+    pub matrices: Option<crate::gemm::Matrices>,
     input: Vec<f32>,
     ops: Vec<Op>,
 }
 
 impl Slot {
+    pub fn mlp(model: std::sync::Arc<crate::mlp::Model>, slot: usize) -> Self {
+        let (blob, net) = crate::mlp::Network::new(model, slot);
+        Self {
+            blob,
+            net: Some(net),
+            matrices: None,
+            input: vec![],
+            ops: vec![],
+        }
+    }
     pub fn new(d: usize, slot: usize, len: usize, reps: usize) -> Self {
+        if crate::MATMUL && d == 2 {
+            let (blob, matrices) = crate::gemm::Matrices::new(slot);
+            return Self {
+                blob,
+                net: None,
+                matrices: Some(matrices),
+                input: Vec::new(),
+                ops: Vec::new(),
+            };
+        }
         let input: Vec<_> = (0..len).map(|i| (i % 251 + slot * 257) as f32).collect();
         let mut graph = GraphManager::new();
         let mut ops: Vec<Op> = Vec::new();
@@ -186,13 +208,22 @@ impl Slot {
         }
         Self {
             blob: graph.freeze().unwrap(),
+            net: None,
+            matrices: None,
             input,
             ops,
         }
     }
 
     pub fn nodes(&self) -> usize {
-        self.ops.len()
+        if let Some(net) = &self.net {
+            return net.nodes();
+        }
+        if self.matrices.is_some() {
+            crate::gemm::ROOTS + 1
+        } else {
+            self.ops.len()
+        }
     }
 
     pub fn run(&self, token: u32, id: usize) {
@@ -219,6 +250,12 @@ impl Slot {
     }
 
     pub fn verify(&self, token: u32) {
+        if let Some(net) = &self.net {
+            return net.verify(token);
+        }
+        if let Some(mat) = &self.matrices {
+            return mat.verify(token);
+        }
         for (i, op) in self.ops.iter().enumerate() {
             let out = op.output.read().unwrap();
             assert_eq!(out.token, token, "missing node={i}");
@@ -241,10 +278,20 @@ mod tests {
     fn sizes_and_slot_reuse() {
         for (d, size) in [(1, 32), (2, 65), (3, 49), (4, 81), (5, 111), (6, 24)] {
             let slot = Slot::new(d, 3, 17, 2);
+            let size = if d == 2 && crate::MATMUL {
+                crate::gemm::ROOTS + 1
+            } else {
+                size
+            };
             assert_eq!(slot.nodes(), size);
             for token in [3, 7] {
                 for id in 0..size {
-                    slot.run(token, id);
+                    if let Some(mat) = &slot.matrices {
+                        // SAFETY: scalar backend does not require a particular CPU.
+                        unsafe { mat.run(token, id, k3_aiRuntime::matmul::Backend::Scalar) };
+                    } else {
+                        slot.run(token, id);
+                    }
                 }
                 slot.verify(token);
             }

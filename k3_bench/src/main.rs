@@ -1,5 +1,8 @@
 //! HERA benchmark init. All runs are fail-fast: no failed samples are dropped.
+mod gemm;
 mod graph;
+mod micro;
+mod mlp;
 mod rvv;
 
 use graph::Slot;
@@ -9,6 +12,7 @@ use k3_aiRuntime::fronted::{
     kd_uring::{UringChannel, build_channel, start_executors, stop_executors, submit_graph},
     set_current_thread_affinity,
 };
+use k3_aiRuntime::matmul::Backend;
 use ov_channels::{ChannelId, Receiver, SharedMemory};
 use std::{
     fs::File,
@@ -30,15 +34,26 @@ unsafe extern "C" {
 
 const SET_POLICY: c_ulong = 0x4B33_00B0;
 const WATCHDOG: Duration = Duration::from_secs(8);
-const MIXED: bool = match option_env!("HB_MIXED") {
+const MATMUL: bool = match option_env!("HB_MATMUL") {
     None => false,
     Some(v) => match v.as_bytes() {
         b"0" => false,
         b"1" => true,
-        _ => panic!("HB_MIXED must be 0 or 1"),
+        _ => panic!("HB_MATMUL must be 0 or 1"),
     },
 };
+const MIXED: bool = MATMUL
+    || match option_env!("HB_MIXED") {
+        None => false,
+        Some(v) => match v.as_bytes() {
+            b"0" => false,
+            b"1" => true,
+            _ => panic!("HB_MIXED must be 0 or 1"),
+        },
+    };
 const MIXED_CPUS: [usize; 4] = [4, 5, 12, 13];
+const SPEED: bool = option_env!("HB_SPEED").is_some();
+const MLP: bool = option_env!("HB_MLP").is_some();
 
 struct Config {
     cpu: usize,
@@ -61,7 +76,7 @@ impl Config {
             warm: parse(option_env!("HB_WARM").unwrap_or("5")),
             samples: parse(option_env!("HB_N").unwrap_or("30")),
             len: parse(option_env!("HB_LEN").unwrap_or("1024")),
-            reps: parse(option_env!("HB_REPS").unwrap_or("8")),
+            reps: parse(option_env!("HB_REPS").unwrap_or(if MATMUL { "1" } else { "8" })),
             policies: list(option_env!("HB_POLICIES").unwrap_or("0,1,2,3")),
             cases: list(option_env!("HB_CASES").unwrap_or(if MIXED {
                 "24"
@@ -72,6 +87,12 @@ impl Config {
         if MIXED {
             assert_eq!((cfg.cpu, cfg.executors), (4, 4));
             assert_eq!(cfg.cases, [24], "HB_MIXED needs HB_CASES=24");
+        }
+        if gemm::LARGE {
+            assert!(SPEED && MATMUL);
+        }
+        if MATMUL && !gemm::LARGE {
+            assert_eq!((cfg.len, cfg.reps), (gemm::M * gemm::N, 1));
         }
         assert!((1..=8).contains(&cfg.executors));
         assert!(
@@ -123,6 +144,7 @@ struct Stats {
     stages: Vec<BatchStats>,
     // Per pinned worker: prefer-A, prefer-X and unhinted joins.
     placement: [AtomicUsize; 3],
+    backends: [AtomicUsize; 3],
 }
 
 struct Work {
@@ -133,12 +155,22 @@ struct Work {
 }
 
 impl Work {
-    fn worker(&self, dev: File, index: usize, cpu: usize) {
+    fn worker(&self, dev: File, index: usize, cpu: usize, mode: usize) {
         bind(cpu);
         let stats = &self.stats[index];
         let width = rvv::width();
         if MIXED {
             assert_eq!(width, if cpu < 8 { 32 } else { 128 });
+        }
+        let backend = if cpu >= 8 && mode != 2 {
+            Backend::Ime
+        } else {
+            Backend::Rvv
+        };
+        if MATMUL {
+            // SAFETY: opt-in K3-only image; CPU affinity, hart ID and VLENB
+            // checked above, known IME harts are 12/13 on the target board.
+            unsafe { gemm::preflight(cpu, backend) };
         }
         stats.width.store(width, Ordering::Release);
         // Reuse the two fixed arrays in the UABI struct. In particular, no
@@ -179,14 +211,16 @@ impl Work {
                 // take so a bad affinity never becomes a plausible hit statistic.
                 rvv::check_cpu(cpu);
                 assert_eq!(rvv::width(), width);
-                for node in &step.taken[..size] {
-                    use k3_aiRuntime::fronted::AiTargetHint;
-                    let bucket = match graph::mixed_hint(node.node_id as usize) {
-                        AiTargetHint::PREFER_A100 => 0,
-                        AiTargetHint::PREFER_X100 => 1,
-                        _ => 2,
-                    };
-                    stats.placement[bucket].fetch_add(1, Ordering::Relaxed);
+                if !MLP {
+                    for node in &step.taken[..size] {
+                        use k3_aiRuntime::fronted::AiTargetHint;
+                        let bucket = match graph::mixed_hint(node.node_id as usize) {
+                            AiTargetHint::PREFER_A100 => 0,
+                            AiTargetHint::PREFER_X100 => 1,
+                            _ => 2,
+                        };
+                        stats.placement[bucket].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             stats.all.record(size);
@@ -203,7 +237,28 @@ impl Work {
             for (i, node) in step.taken[..size].iter().enumerate() {
                 let (token, id) = (node.user_token, node.node_id);
                 let slot = token as usize % self.slots.len();
-                self.slots[slot].run(token, id as usize);
+                if MLP {
+                    let net = self.slots[slot].net.as_ref().unwrap();
+                    // SAFETY: verified K3 worker, as for the GEMM benchmark.
+                    if let Some(actual) = unsafe { net.run(token, id as usize, backend) } {
+                        assert_eq!(actual, backend);
+                        stats.backends[if actual == Backend::Ime { 2 } else { 1 }]
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if MATMUL {
+                    let matrices = self.slots[slot].matrices.as_ref().unwrap();
+                    // SAFETY: preflight and per-take pin and VLENB checks passed.
+                    if let Some(actual) = unsafe { matrices.run(token, id as usize, backend) } {
+                        let i = match actual {
+                            Backend::Scalar => 0,
+                            Backend::Rvv => 1,
+                            Backend::Ime => 2,
+                        };
+                        stats.backends[i].fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    self.slots[slot].run(token, id as usize);
+                }
                 step.completes[i] = K3AiCompleteNodeParam {
                     user_token: token,
                     node_id: id,
@@ -240,6 +295,9 @@ impl Work {
     }
 
     fn drain_placement(&self, n: usize) -> Vec<[usize; 3]> {
+        if MLP {
+            return vec![[0; 3]; self.stats.len()];
+        }
         if !MIXED {
             return Vec::new();
         }
@@ -248,10 +306,28 @@ impl Work {
             .iter()
             .map(|s| std::array::from_fn(|i| s.placement[i].swap(0, Ordering::AcqRel)))
             .collect();
-        for (i, expected) in [32 * n, 32 * n, n].into_iter().enumerate() {
+        let half = if MATMUL { gemm::ROOTS / 2 } else { 32 };
+        for (i, expected) in [half * n, half * n, n].into_iter().enumerate() {
             assert_eq!(counts.iter().map(|row| row[i]).sum::<usize>(), expected);
         }
         counts
+    }
+
+    fn drain_backends(&self, placement: &[[usize; 3]]) -> Vec<[usize; 3]> {
+        if !MATMUL {
+            return Vec::new();
+        }
+        self.stats
+            .iter()
+            .zip(placement)
+            .map(|(s, p)| {
+                let counts = std::array::from_fn(|i| s.backends[i].swap(0, Ordering::AcqRel));
+                if !MLP {
+                    assert_eq!(counts.iter().sum::<usize>(), p[0] + p[1]);
+                }
+                counts
+            })
+            .collect()
     }
 
     fn phase(
@@ -342,7 +418,15 @@ fn crc32(data: &[u8]) -> u32 {
     !v
 }
 
-fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_>, next: &mut u32) {
+fn run_case(
+    cfg: &Config,
+    case: usize,
+    ch: &UringChannel,
+    receiver: &Receiver<'_>,
+    next: &mut u32,
+    mode: usize,
+    tp: usize,
+) {
     let (d, w) = if case == 24 { (2, 4) } else { (case, 1) };
     let (c, e, n, l, r, warm) = (
         cfg.cpu,
@@ -354,8 +438,20 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
     );
     let dev = ch.try_clone_dev().unwrap();
     let stages = graph::stages(d);
+    let model = MLP.then(|| mlp::Model::new(tp));
     let pool = Arc::new(Work {
-        slots: (0..w).map(|i| Slot::new(d, i, l, r)).collect(),
+        slots: (0..w)
+            .map(|i| {
+                if let Some(model) = &model {
+                    return Slot::mlp(model.clone(), i);
+                }
+                let mut slot = Slot::new(d, i, l, r);
+                if matches!(mode, 4 | 6) {
+                    slot.matrices.as_mut().unwrap().prepare();
+                }
+                slot
+            })
+            .collect(),
         stats: (0..e)
             .map(|_| Stats {
                 stages: stages.iter().map(|_| BatchStats::default()).collect(),
@@ -374,8 +470,13 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
         .map(|i| {
             let fd = dev.try_clone().unwrap();
             let work = pool.clone();
-            let cpu = if MIXED { MIXED_CPUS[i] } else { c + i };
-            thread::spawn(move || work.worker(fd, i, cpu))
+            let cpu = match mode {
+                1 => 4 + i,
+                2..=4 => 12 + i,
+                _ if MIXED => MIXED_CPUS[i],
+                _ => c + i,
+            };
+            thread::spawn(move || work.worker(fd, i, cpu, mode))
         })
         .collect();
     let started = Instant::now();
@@ -401,11 +502,12 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
         assert_eq!(rc, 0, "SET_POLICY s={s}");
         pool.phase(ch, receiver, next, warm);
         let ([warm_nodes, ..], _) = pool.reset_stats(stages, warm);
-        pool.drain_placement(warm);
+        pool.drain_backends(&pool.drain_placement(warm));
         assert_eq!(warm_nodes, warm * pool.slots[0].nodes());
         let (mut latency, elapsed) = pool.phase(ch, receiver, next, n);
         let ([nodes, batches, max_taken, steps], phases) = pool.reset_stats(stages, n);
         let placement = pool.drain_placement(n);
+        let backends = pool.drain_backends(&placement);
         assert_eq!(nodes, n * pool.slots[0].nodes());
         assert_eq!(steps, batches);
         assert!(batches > 0 && max_taken > 0 && elapsed > 0);
@@ -415,6 +517,30 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
             percentile(&latency, 99),
             latency[n - 1],
         );
+        if MLP {
+            let rvv: usize = backends.iter().map(|v| v[1]).sum();
+            let ime: usize = backends.iter().map(|v| v[2]).sum();
+            assert_eq!(rvv + ime, (2 * tp + 1) * n);
+            let line = format!(
+                "ML2,{tp},{mode},{w},{s},{warm},{n},{p50},{p99},{elapsed},{nodes},{batches},{rvv},{ime}"
+            );
+            for _ in 0..6 {
+                println!("{line},{:08x}", crc32(line.as_bytes()));
+            }
+            continue;
+        }
+        if SPEED {
+            let rvv: usize = backends.iter().map(|v| v[1]).sum();
+            let ime: usize = backends.iter().map(|v| v[2]).sum();
+            assert_eq!(rvv + ime, n * gemm::ROOTS);
+            let line = format!(
+                "HE2,{mode},{w},{s},{warm},{n},{p50},{p99},{elapsed},{nodes},{batches},{rvv},{ime}"
+            );
+            for _ in 0..6 {
+                println!("{line},{:08x}", crc32(line.as_bytes()));
+            }
+            continue;
+        }
         let line = format!(
             "HB1,{d},{w},{s},{n},{c},{e},{v},{l},{r},{warm},{p50},{p99},{max},{elapsed},{nodes},{batches},{max_taken},{steps}"
         );
@@ -426,6 +552,20 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
             let cpu = MIXED_CPUS[i];
             let width = pool.stats[i].width.load(Ordering::Acquire);
             let line = format!("HM1,{d},{w},{s},{n},{cpu},{width},{a},{x},{joins}");
+            let check = crc32(line.as_bytes());
+            for _ in 0..5 {
+                println!("{line},{check:08x}");
+            }
+        }
+        for (i, [scalar, rvv, ime]) in backends.into_iter().enumerate() {
+            let cpu = MIXED_CPUS[i];
+            let width = pool.stats[i].width.load(Ordering::Acquire);
+            let line = format!(
+                "HG1,{d},{w},{s},{n},{cpu},{width},{},{},{},{scalar},{rvv},{ime}",
+                gemm::M,
+                gemm::K,
+                gemm::N
+            );
             let check = crc32(line.as_bytes());
             for _ in 0..5 {
                 println!("{line},{check:08x}");
@@ -466,8 +606,42 @@ fn main() {
     let receiver = shm.receiver(ChannelId::new(K3_CHANNEL_RECIVERID)).unwrap();
     let mut next = 0;
     println!("HB_START cases={:?} policies={:?}", cfg.cases, cfg.policies);
-    for &case in &cfg.cases {
-        run_case(&cfg, case, &ch, &receiver, &mut next);
+    if MLP {
+        assert!(MATMUL && !SPEED && cfg.policies == [13]);
+        for (index, mode) in [1, 4, 6].into_iter().enumerate() {
+            for case in [2, 24] {
+                if option_env!("HB_TP_AUTO") == Some("1") {
+                    let tp = mlp::auto_tp(mode, if case == 24 { 4 } else { 1 });
+                    run_case(&cfg, case, &ch, &receiver, &mut next, mode, tp);
+                    continue;
+                }
+                for j in 0..3 {
+                    run_case(
+                        &cfg,
+                        case,
+                        &ch,
+                        &receiver,
+                        &mut next,
+                        mode,
+                        [1, 2, 4][(index + j) % 3],
+                    );
+                }
+            }
+        }
+    } else if SPEED {
+        assert!(MATMUL && cfg.policies == [13]);
+        if !gemm::LARGE {
+            micro::run();
+        }
+        for mode in 1..=6 {
+            for case in [2, 24] {
+                run_case(&cfg, case, &ch, &receiver, &mut next, mode, 1);
+            }
+        }
+    } else {
+        for &case in &cfg.cases {
+            run_case(&cfg, case, &ch, &receiver, &mut next, 0, 1);
+        }
     }
     println!("HERA_BOARD_DONE PASS");
     park();
@@ -479,9 +653,10 @@ mod tests {
     fn mixed_d2_counts() {
         use super::*;
         use k3_aiRuntime::fronted::AiTargetHint;
-        assert_eq!(graph::mixed_hint(64), AiTargetHint::PREFER_CPU);
+        let roots = if MATMUL { gemm::ROOTS } else { 64 };
+        assert_eq!(graph::mixed_hint(roots), AiTargetHint::PREFER_CPU);
         assert!(
-            (0..32).all(|i| graph::mixed_hint(2 * i) == AiTargetHint::PREFER_A100
+            (0..roots / 2).all(|i| graph::mixed_hint(2 * i) == AiTargetHint::PREFER_A100
                 && graph::mixed_hint(2 * i + 1) == AiTargetHint::PREFER_X100)
         );
         if MIXED {
@@ -491,7 +666,18 @@ mod tests {
                 stage_by_node: vec![],
                 stop: AtomicBool::new(false),
             };
-            let counts = [[4, 12, 0], [2, 14, 0], [12, 4, 1], [14, 2, 0]];
+            let counts = if MLP {
+                // MLP records actual GEMM backends, not alternating D2 hints.
+                work.stats[0].backends[1].store(3, Ordering::Relaxed);
+                let placement = work.drain_placement(1);
+                assert_eq!(work.drain_backends(&placement)[0], [0, 3, 0]);
+                assert_eq!(work.drain_backends(&placement)[0], [0; 3]);
+                [[0; 3]; 4]
+            } else if roots == 8 {
+                [[0, 2, 0], [0, 2, 0], [2, 0, 1], [2, 0, 0]]
+            } else {
+                [[4, 12, 0], [2, 14, 0], [12, 4, 1], [14, 2, 0]]
+            };
             for (worker, row) in work.stats.iter().zip(counts) {
                 for (counter, value) in worker.placement.iter().zip(row) {
                     counter.store(value, Ordering::Relaxed);
