@@ -64,7 +64,7 @@ impl Config {
         );
         assert!(cfg.warm <= 100_000 && (1..=100_000).contains(&cfg.samples));
         assert!((1..=32768).contains(&cfg.len) && (1..=4096).contains(&cfg.reps));
-        assert!(cfg.policies.iter().all(|&s| s <= 12));
+        assert!(cfg.policies.iter().all(|&s| s <= 13));
         assert!(cfg.cases.iter().all(|d| matches!(d, 1..=6 | 24)));
         cfg
     }
