@@ -54,7 +54,7 @@ impl Config {
             len: parse(option_env!("HB_LEN").unwrap_or("1024")),
             reps: parse(option_env!("HB_REPS").unwrap_or("8")),
             policies: list(option_env!("HB_POLICIES").unwrap_or("0,1,2,3")),
-            cases: list(option_env!("HB_CASES").unwrap_or("1,2,24,3,4")),
+            cases: list(option_env!("HB_CASES").unwrap_or("1,2,24,3,4,5")),
         };
         assert!((1..=8).contains(&cfg.executors));
         assert!(
@@ -64,8 +64,8 @@ impl Config {
         );
         assert!(cfg.warm <= 100_000 && (1..=100_000).contains(&cfg.samples));
         assert!((1..=32768).contains(&cfg.len) && (1..=4096).contains(&cfg.reps));
-        assert!(cfg.policies.iter().all(|&s| s <= 11));
-        assert!(cfg.cases.iter().all(|d| matches!(d, 1..=4 | 24)));
+        assert!(cfg.policies.iter().all(|&s| s <= 12));
+        assert!(cfg.cases.iter().all(|d| matches!(d, 1..=6 | 24)));
         cfg
     }
 }
@@ -77,18 +77,39 @@ fn bind(id: usize) {
 }
 
 #[derive(Default)]
-#[repr(align(128))]
-struct Stats {
-    width: AtomicUsize,
+struct BatchStats {
     nodes: AtomicUsize,
     batches: AtomicUsize,
     max_taken: AtomicUsize,
+}
+
+impl BatchStats {
+    fn record(&self, size: usize) {
+        self.nodes.fetch_add(size, Ordering::Relaxed);
+        self.batches.fetch_add(1, Ordering::Relaxed);
+        self.max_taken.fetch_max(size, Ordering::Relaxed);
+    }
+
+    fn drain(&self, total: &mut [usize; 3]) {
+        total[0] += self.nodes.swap(0, Ordering::AcqRel);
+        total[1] += self.batches.swap(0, Ordering::AcqRel);
+        total[2] = total[2].max(self.max_taken.swap(0, Ordering::AcqRel));
+    }
+}
+
+#[derive(Default)]
+#[repr(align(128))]
+struct Stats {
+    width: AtomicUsize,
+    all: BatchStats,
     steps: AtomicUsize,
+    stages: Vec<BatchStats>,
 }
 
 struct Work {
     slots: Vec<Slot>,
     stats: Vec<Stats>,
+    stage_by_node: Vec<usize>,
     stop: AtomicBool,
 }
 
@@ -131,9 +152,17 @@ impl Work {
                 continue;
             }
             assert!(size <= K3_AI_MAX_TAKE);
-            stats.nodes.fetch_add(size, Ordering::Relaxed);
-            stats.batches.fetch_add(1, Ordering::Relaxed);
-            stats.max_taken.fetch_max(size, Ordering::Relaxed);
+            stats.all.record(size);
+            // D4/D5 have W=1 and a strict dependency between stages.
+            if !self.stage_by_node.is_empty() {
+                let stage = self.stage_by_node[step.taken[0].node_id as usize];
+                assert!(
+                    step.taken[..size]
+                        .iter()
+                        .all(|node| self.stage_by_node[node.node_id as usize] == stage)
+                );
+                stats.stages[stage].record(size);
+            }
             for (i, node) in step.taken[..size].iter().enumerate() {
                 let (token, id) = (node.user_token, node.node_id);
                 let slot = token as usize % self.slots.len();
@@ -151,15 +180,26 @@ impl Work {
         assert_eq!(rvv::width(), width);
     }
 
-    fn reset_stats(&self) -> [usize; 4] {
-        let mut totals = [0; 4];
+    fn reset_stats(&self, stages: &[graph::Stage], n: usize) -> ([usize; 4], Vec<[usize; 3]>) {
+        let mut totals = [0; 3];
+        let mut steps = 0;
+        let mut phases = vec![[0; 3]; stages.len()];
         for s in &self.stats {
-            totals[3] += s.steps.swap(0, Ordering::AcqRel);
-            totals[0] += s.nodes.swap(0, Ordering::AcqRel);
-            totals[1] += s.batches.swap(0, Ordering::AcqRel);
-            totals[2] = totals[2].max(s.max_taken.swap(0, Ordering::AcqRel));
+            steps += s.steps.swap(0, Ordering::AcqRel);
+            s.all.drain(&mut totals);
+            for (stage, total) in s.stages.iter().zip(&mut phases) {
+                stage.drain(total);
+            }
         }
-        totals
+        let [nodes, batches, max] = totals;
+        if !phases.is_empty() {
+            for (stage, counts) in stages.iter().zip(&phases) {
+                assert_eq!(counts[0], n * stage.nodes());
+            }
+            assert_eq!(phases.iter().map(|v| v[1]).sum::<usize>(), batches);
+            assert_eq!(phases.iter().map(|v| v[2]).max(), Some(max));
+        }
+        ([nodes, batches, max, steps], phases)
     }
 
     fn phase(
@@ -261,9 +301,20 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
         cfg.warm,
     );
     let dev = ch.try_clone_dev().unwrap();
+    let stages = graph::stages(d);
     let pool = Arc::new(Work {
         slots: (0..w).map(|i| Slot::new(d, i, l, r)).collect(),
-        stats: (0..e).map(|_| Stats::default()).collect(),
+        stats: (0..e)
+            .map(|_| Stats {
+                stages: stages.iter().map(|_| BatchStats::default()).collect(),
+                ..Default::default()
+            })
+            .collect(),
+        stage_by_node: stages
+            .iter()
+            .enumerate()
+            .flat_map(|(i, stage)| std::iter::repeat_n(i, stage.nodes()))
+            .collect(),
         stop: AtomicBool::new(false),
     });
     start_executors(&dev).unwrap();
@@ -294,10 +345,10 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
         let rc = unsafe { ioctl(dev.as_raw_fd(), SET_POLICY, s) };
         assert_eq!(rc, 0, "SET_POLICY s={s}");
         pool.phase(ch, receiver, next, warm);
-        let [warm_nodes, ..] = pool.reset_stats();
+        let ([warm_nodes, ..], _) = pool.reset_stats(stages, warm);
         assert_eq!(warm_nodes, warm * pool.slots[0].nodes());
         let (mut latency, elapsed) = pool.phase(ch, receiver, next, n);
-        let [nodes, batches, max_taken, steps] = pool.reset_stats();
+        let ([nodes, batches, max_taken, steps], phases) = pool.reset_stats(stages, n);
         assert_eq!(nodes, n * pool.slots[0].nodes());
         assert_eq!(steps, batches);
         assert!(batches > 0 && max_taken > 0 && elapsed > 0);
@@ -313,6 +364,13 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
         let check = crc32(line.as_bytes());
         for _ in 0..3 {
             println!("{line},{check:08x}");
+        }
+        for (phase, [nodes, batches, max_taken]) in phases.into_iter().enumerate() {
+            let line = format!("HP1,{d},{w},{s},{n},{c},{e},{phase},{nodes},{batches},{max_taken}");
+            let check = crc32(line.as_bytes());
+            for _ in 0..5 {
+                println!("{line},{check:08x}");
+            }
         }
     }
     pool.stop.store(true, Ordering::Release);
@@ -351,6 +409,36 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phase_totals_and_reset() {
+        use super::*;
+        let stages = graph::stages(4);
+        let work = Work {
+            slots: vec![],
+            stats: (0..2)
+                .map(|_| Stats {
+                    stages: stages.iter().map(|_| BatchStats::default()).collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            stage_by_node: vec![],
+            stop: AtomicBool::new(false),
+        };
+        for (i, stage) in stages.iter().enumerate() {
+            let size = if i == 1 { 8 } else { 1 };
+            for j in 0..stage.nodes() / size {
+                let s = &work.stats[j % 2];
+                s.all.record(size);
+                s.stages[i].record(size);
+                s.steps.fetch_add(1, Ordering::Release);
+            }
+        }
+        let (all, phases) = work.reset_stats(stages, 1);
+        assert_eq!(all, [81, 25, 8, 25]);
+        assert_eq!(phases, [[8, 8, 1], [64, 8, 8], [1, 1, 1], [8, 8, 1]]);
+        assert_eq!(work.reset_stats(stages, 0), ([0; 4], vec![[0; 3]; 4]));
+    }
+
     #[test]
     fn checksum_and_quantile() {
         assert_eq!(super::crc32(b"123456789"), 0xcbf43926);

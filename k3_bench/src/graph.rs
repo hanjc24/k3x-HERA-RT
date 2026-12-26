@@ -4,6 +4,39 @@ use k3_aiRuntime::fronted::{
 };
 use std::sync::RwLock;
 
+#[derive(Clone, Copy)]
+pub enum Stage {
+    Chain(usize),
+    Parallel(usize),
+    Join,
+}
+
+impl Stage {
+    pub fn nodes(self) -> usize {
+        match self {
+            Self::Chain(n) | Self::Parallel(n) => n,
+            Self::Join => 1,
+        }
+    }
+}
+
+pub fn stages(d: usize) -> &'static [Stage] {
+    use Stage::*;
+    match d {
+        4 => &[Chain(8), Parallel(64), Join, Chain(8)],
+        5 => &[
+            Parallel(32),
+            Join,
+            Chain(4),
+            Parallel(8),
+            Join,
+            Parallel(64),
+            Join,
+        ],
+        _ => &[],
+    }
+}
+
 // Node IDs are topological. A multi-input node is a control barrier: it
 // computes one real addition on its first input, not a fictitious 64-way ADD.
 fn topology(d: usize) -> Vec<Vec<usize>> {
@@ -25,7 +58,25 @@ fn topology(d: usize) -> Vec<Vec<usize>> {
             g.push((15..48).collect());
             g
         }
-        4 => {
+        4 | 5 => {
+            let mut g = Vec::new();
+            let mut parents = vec![];
+            for &stage in stages(d) {
+                let start = g.len();
+                for _ in 0..stage.nodes() {
+                    g.push(parents.clone());
+                    if matches!(stage, Stage::Chain(_)) {
+                        parents = vec![g.len() - 1];
+                    }
+                }
+                if !matches!(stage, Stage::Chain(_)) {
+                    parents = (start..g.len()).collect();
+                }
+            }
+            g
+        }
+        // Original 24-node D4 retained under a distinct case number.
+        6 => {
             let mut g = chain(8);
             let mut prev = vec![];
             for _ in 0..3 {
@@ -81,9 +132,12 @@ impl Slot {
         let mut graph = GraphManager::new();
         let mut ops: Vec<Op> = Vec::new();
         let mut ids = Vec::new();
-        for (i, deps) in topology(d).into_iter().enumerate() {
-            let barrier = d != 1 && i + 1 == [0, 32, 65, 49, 24][d];
-            let n = if barrier { 1 } else { len };
+        let graph_deps = topology(d);
+        let count = graph_deps.len();
+        for (i, deps) in graph_deps.into_iter().enumerate() {
+            // Internal joins need a full-width output to feed the next stage.
+            let barrier = deps.len() > 1 && (d != 6 || i + 1 == count);
+            let n = if barrier && i + 1 == count { 1 } else { len };
             let (lhs, offset) = match deps.first() {
                 None => (desc(&input[..n]), 0),
                 Some(&pred) => {
@@ -171,7 +225,7 @@ mod tests {
     use super::*;
     #[test]
     fn sizes_and_slot_reuse() {
-        for (d, size) in [(1, 32), (2, 65), (3, 49), (4, 24)] {
+        for (d, size) in [(1, 32), (2, 65), (3, 49), (4, 81), (5, 111), (6, 24)] {
             let slot = Slot::new(d, 3, 17, 2);
             assert_eq!(slot.nodes(), size);
             for token in [3, 7] {
@@ -181,5 +235,19 @@ mod tests {
                 slot.verify(token);
             }
         }
+    }
+
+    #[test]
+    fn frontier_transitions() {
+        let d4 = topology(4);
+        assert!(d4[8..72].iter().all(|p| p == &[7]));
+        assert_eq!(d4[72], (8..72).collect::<Vec<_>>());
+        assert_eq!(d4[73], [72]);
+        let d5 = topology(5);
+        assert_eq!(d5[32], (0..32).collect::<Vec<_>>());
+        assert!(d5[37..45].iter().all(|p| p == &[36]));
+        assert_eq!(d5[45], (37..45).collect::<Vec<_>>());
+        assert!(d5[46..110].iter().all(|p| p == &[45]));
+        assert_eq!(d5[110], (46..110).collect::<Vec<_>>());
     }
 }

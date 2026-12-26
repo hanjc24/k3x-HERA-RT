@@ -109,7 +109,147 @@ struct InFlight {
 
 /// 就绪的 DirectInline 节点队列（照提交进程 pid 归属）。
 /// 领取时按当前并行需求、关键路径和解锁收益排序，同分 FIFO。
-static DIRECT_QUEUE: Mutex<Vec<DirectTask>> = Mutex::new(Vec::new());
+static DIRECT_QUEUE: Mutex<DirectQueue> = Mutex::new(DirectQueue {
+    tasks: Vec::new(),
+    waves: Vec::new(),
+    pressure: Vec::new(),
+});
+
+// A sparse histogram of the live DirectInline frontier. Keep it under the
+// queue lock, not GraphState: selection must never lock a graph. A running
+// longer chain is still critical even while its next node is not ready.
+struct Wave {
+    pid: u32,
+    token: u32,
+    depth: u32,
+    ready: usize,
+    running: usize,
+    urgent: usize,
+    peak: usize,
+}
+
+// Cover gaps between submit bursts. Not tied to a task ID or graph shape.
+const PRESSURE_WAVES: usize = 64;
+
+struct DirectQueue {
+    tasks: Vec<DirectTask>,
+    waves: Vec<Wave>,
+    // Remaining wave starts with recent overlap, scoped to the process.
+    pressure: Vec<(u32, usize)>,
+}
+
+impl DirectQueue {
+    fn push(&mut self, task: DirectTask) {
+        let wave =
+            match self.waves.iter_mut().find(|w| {
+                w.pid == task.pid && w.token == task.user_token && w.depth == task.priority
+            }) {
+                Some(w) => w,
+                None => {
+                    // Observe overlap at publication, before the first take.
+                    // Age by new waves (not by polling rate or wall time).
+                    let overlap = self
+                        .waves
+                        .iter()
+                        .any(|w| w.pid == task.pid && w.token != task.user_token);
+                    if let Some(i) = self.pressure.iter().position(|p| p.0 == task.pid) {
+                        if overlap {
+                            self.pressure[i].1 = PRESSURE_WAVES;
+                        } else {
+                            self.pressure[i].1 -= 1;
+                            if self.pressure[i].1 == 0 {
+                                self.pressure.swap_remove(i);
+                            }
+                        }
+                    } else if overlap {
+                        // Advisory only: bound history even if a PID vanishes
+                        // through timeout rather than explicit retirement.
+                        if self.pressure.len() == 64 {
+                            self.pressure.remove(0);
+                        }
+                        self.pressure.push((task.pid, PRESSURE_WAVES));
+                    }
+                    self.waves.push(Wave {
+                        pid: task.pid,
+                        token: task.user_token,
+                        depth: task.priority,
+                        ready: 0,
+                        running: 0,
+                        urgent: 0,
+                        peak: 0,
+                    });
+                    self.waves.last_mut().unwrap()
+                }
+            };
+        wave.ready += 1;
+        wave.peak = wave.peak.max(wave.ready);
+        wave.urgent +=
+            usize::from(task.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
+        self.tasks.push(task);
+    }
+
+    fn remove(&mut self, i: usize) -> DirectTask {
+        let task = self.tasks.remove(i);
+        let w = self
+            .waves
+            .iter_mut()
+            .find(|w| w.pid == task.pid && w.token == task.user_token && w.depth == task.priority)
+            .unwrap();
+        w.ready -= 1;
+        w.running += 1;
+        w.urgent -= usize::from(task.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
+        task
+    }
+
+    fn finish(&mut self, pid: u32, token: u32, depth: u32) {
+        let i = self
+            .waves
+            .iter()
+            .position(|w| w.pid == pid && w.token == token && w.depth == depth)
+            .unwrap();
+        let w = &mut self.waves[i];
+        w.running -= 1;
+        if w.ready + w.running == 0 {
+            self.waves.swap_remove(i);
+        }
+    }
+
+    // Fast FIFO is equivalent to the P1 ranking only for tied, zero-gain
+    // candidates across *all* graphs of this PID. Separate the cost of
+    // ranking from the grain decision: a single graph can still batch.
+    fn frontier(&self, pid: u32) -> (usize, bool, bool) {
+        let mut ready = 0;
+        let mut depth = 0;
+        let mut running_depth = 0;
+        let mut uniform = true;
+        let mut wide = false;
+        let competing = self.pressure.iter().any(|p| p.0 == pid);
+        for w in self.waves.iter().filter(|w| w.pid == pid) {
+            if w.running != 0 {
+                running_depth = running_depth.max(w.depth);
+            }
+            if w.ready == 0 {
+                continue;
+            }
+            uniform &= w.urgent == 0 && (ready == 0 || depth == w.depth);
+            depth = w.depth;
+            ready += w.ready;
+            wide |= w.peak >= k3_aiUabi::K3_AI_MAX_TAKE;
+        }
+        (
+            ready,
+            uniform && wide && running_depth <= depth,
+            competing && wide,
+        )
+    }
+}
+
+impl core::ops::Deref for DirectQueue {
+    type Target = [DirectTask];
+    fn deref(&self) -> &Self::Target {
+        &self.tasks
+    }
+}
 
 /// 已被用户线程取走、尚未回报完成的 DirectInline 节点。
 static INFLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
@@ -197,7 +337,29 @@ impl GraphJob {
                 0 => newly_ready.push(next),
                 1 => {
                     let last = state.pending_xor[i] as usize;
-                    self.unlocks[last].fetch_add(1, Ordering::Relaxed);
+                    if self.exec_paths[last] == AiExecPath::DIRECT_INLINE {
+                        // Serialize zero -> positive with publication and claim.
+                        // An old completion may race cancellation and token reuse.
+                        let mut q = DIRECT_QUEUE.lock();
+                        if self.unlocks[last].fetch_add(1, Ordering::Relaxed) == 0
+                            && q.iter().any(|t| {
+                                t.node_id as usize == last && Arc::ptr_eq(&t.unlocks, &self.unlocks)
+                            })
+                        {
+                            let w = q
+                                .waves
+                                .iter_mut()
+                                .find(|w| {
+                                    w.pid == self.pid
+                                        && w.token == self.user_token
+                                        && w.depth == self.priority[last]
+                                })
+                                .unwrap();
+                            w.urgent += 1;
+                        }
+                    } else {
+                        self.unlocks[last].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 _ => {}
             }
@@ -548,9 +710,12 @@ fn fail_job(job: &Arc<GraphJob>) {
     NODE_QUEUE
         .lock()
         .retain(|task| !Arc::ptr_eq(&task.job, job));
-    DIRECT_QUEUE
-        .lock()
-        .retain(|t| !(t.pid == pid && t.user_token == user_token));
+    {
+        let mut q = DIRECT_QUEUE.lock();
+        q.tasks
+            .retain(|t| !(t.pid == pid && t.user_token == user_token));
+        q.waves.retain(|w| !(w.pid == pid && w.token == user_token));
+    }
     INFLIGHT
         .lock()
         .retain(|t| !(t.pid == pid && t.user_token == user_token));
@@ -569,6 +734,7 @@ pub fn retire_process(pid: u32) {
     for job in jobs {
         fail_job(&job);
     }
+    DIRECT_QUEUE.lock().pressure.retain(|p| p.0 != pid);
 }
 
 /// 回收超时 / 进程已退出的图。由内核周期调用（约 50ms 一次）。
@@ -632,6 +798,7 @@ fn wide_frontier(indegree: &[usize], depth: &[u32], paths: &[AiExecPath]) -> boo
 /// 0: FIFO/1 (actual enqueue order); 1/4/5/6: static CP capped at 8/2/4/16;
 /// 2: static CP with fair share; 3: P1; 7: P1 ranking and fair share only.
 /// 8: static CP/1; 9: FIFO/8; 10: P1 with a single-claim fast path for wide waves.
+/// 12/13: dynamic frontier on X100/A100 (internal IDs after hardware selection).
 /// Unknown selectors retain P1. Fixed caps never wait for a full batch.
 /// FIFO refers to dequeue order: all policies share `order_ready`'s static
 /// pre-sort of simultaneously ready nodes, not the original graph ID order.
@@ -646,11 +813,17 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
     let mut queue = DIRECT_QUEUE.lock();
     // Avoid scanning/removing a whole batch before any other executor can
     // participate. Honor the oldest per-PID task; never index by user token.
-    if policy == 10 {
+    let (ready, uniform, contention) = if matches!(policy, 12 | 13) {
+        queue.frontier(pid)
+    } else {
+        (0, false, false)
+    };
+    let single = policy == 12 && contention;
+    if policy == 10 || (single && uniform) {
         let Some(i) = queue.iter().position(|t| t.pid == pid) else {
             return taken;
         };
-        if queue[i].wide {
+        if uniform || queue[i].wide {
             let task = queue.remove(i);
             INFLIGHT.lock().push(InFlight {
                 pid,
@@ -661,9 +834,14 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
             return vec![(task.user_token, task.node_id)];
         }
     }
-    let ready = queue.iter().filter(|t| t.pid == pid).count();
+    let ready = if matches!(policy, 12 | 13) {
+        ready
+    } else {
+        queue.iter().filter(|t| t.pid == pid).count()
+    };
     let consumers = consumers.max(1);
     let cap = match policy {
+        12 if single => 1,
         0 | 8 => 1,
         1 | 9 => 8,
         4 => 2,
@@ -677,6 +855,14 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
     let scarce = ready < consumers;
     let mut batch_depth = None;
     while tasks.len() < limit {
+        if uniform {
+            if let Some(i) = queue.iter().position(|t| t.pid == pid) {
+                tasks.push(queue.remove(i));
+            } else {
+                break;
+            }
+            continue;
+        }
         let best = queue
             .iter()
             .enumerate()
@@ -759,13 +945,16 @@ pub fn complete_direct_node(
         .find(|(p, t, _)| *p == pid && *t == user_token)
         .map(|(_, _, job)| job.clone())
         .ok_or(SchedulerErr::InvalidGraph)?;
+    let mut queue = DIRECT_QUEUE.lock();
     let mut inflight = INFLIGHT.lock();
     let index = inflight
         .iter()
         .position(|t| t.pid == pid && t.user_token == user_token && t.node_id == node_id)
         .ok_or(SchedulerErr::InvalidGraph)?;
     inflight.swap_remove(index);
+    queue.finish(pid, user_token, job.priority[node_id as usize]);
     drop(inflight);
+    drop(queue);
     drop(jobs);
 
     if job
@@ -810,6 +999,77 @@ mod tests {
         JOBS.lock().push((job.pid, job.user_token, job.clone()));
         dispatch_ready(&job, roots);
         job
+    }
+
+    #[test]
+    fn frontier_enters_mid_chain_and_forgets_after_drain() {
+        let _serial = REGISTRY_TEST.lock();
+        // One root -> 16 parallel nodes -> join -> sink. No static wide flag.
+        let mut succ = vec![vec![17]; 19];
+        succ[0] = (1..17).collect();
+        succ[17] = vec![18];
+        succ[18].clear();
+        let mut deg = vec![1; 19];
+        deg[0] = 0;
+        deg[17] = 16;
+        let job = enqueue_direct(deg, succ);
+        assert_eq!(DIRECT_QUEUE.lock().frontier(job.pid), (1, false, false));
+        assert_eq!(take_direct_policy(job.pid, 16, 1, 12), vec![(7, 0)]);
+        let finish = |id| {
+            DIRECT_QUEUE
+                .lock()
+                .finish(job.pid, 7, job.priority[id as usize]);
+            INFLIGHT
+                .lock()
+                .retain(|t| t.pid != job.pid || t.node_id != id);
+            dispatch_ready(&job, job.complete_node(id));
+        };
+        finish(0);
+        assert_eq!(DIRECT_QUEUE.lock().frontier(job.pid), (16, true, false));
+        assert_eq!(take_direct_policy(job.pid, 1, 1, 12), vec![(7, 1)]);
+        finish(1);
+        assert_eq!(take_direct_policy(job.pid, 16, 3, 13).len(), 5);
+        for id in 2..=6 {
+            finish(id);
+        }
+        for id in 7..=15 {
+            assert_eq!(take_direct_policy(job.pid, 1, 1, 12), vec![(7, id)]);
+            finish(id);
+        }
+        assert_eq!(DIRECT_QUEUE.lock().frontier(job.pid), (1, false, false)); // last pred urgent
+        assert_eq!(take_direct_policy(job.pid, 16, 1, 12), vec![(7, 16)]);
+        finish(16);
+        assert_eq!(DIRECT_QUEUE.lock().frontier(job.pid), (1, false, false));
+        retire_process(job.pid);
+        assert!(DIRECT_QUEUE.lock().waves.is_empty());
+    }
+
+    #[test]
+    fn frontier_respects_other_graph_critical_work_and_pid_isolation() {
+        let _serial = REGISTRY_TEST.lock();
+        let wave = enqueue_direct(vec![0; 32], vec![vec![]; 32]);
+        let mut chain = job_with(vec![0, 1, 1], vec![vec![1], vec![2], vec![]]);
+        let inner = Arc::get_mut(&mut chain).unwrap();
+        inner.user_token = 8;
+        inner.exec_paths.fill(AiExecPath::DIRECT_INLINE);
+        JOBS.lock().push((chain.pid, 8, chain.clone()));
+        dispatch_ready(&chain, vec![0]);
+        assert!(take_direct_policy(999, 16, 1, 12).is_empty());
+        assert_eq!(take_direct_policy(wave.pid, 16, 1, 12), vec![(8, 0)]);
+        assert_eq!(DIRECT_QUEUE.lock().frontier(wave.pid), (32, false, true));
+        assert_eq!(take_direct_policy(wave.pid, 16, 1, 12), vec![(7, 0)]);
+        fail_job(&chain);
+        assert_eq!(DIRECT_QUEUE.lock().frontier(wave.pid), (31, true, true));
+        assert_eq!(take_direct_policy(wave.pid, 16, 1, 12).len(), 1);
+        fail_job(&wave);
+        for i in 1..=PRESSURE_WAVES {
+            let next = enqueue_direct(vec![0; 32], vec![vec![]; 32]);
+            let expected = if i == PRESSURE_WAVES { 16 } else { 1 };
+            assert_eq!(take_direct_policy(next.pid, 16, 1, 12).len(), expected);
+            fail_job(&next);
+        }
+        retire_process(wave.pid);
+        assert!(DIRECT_QUEUE.lock().waves.is_empty());
     }
 
     #[test]
