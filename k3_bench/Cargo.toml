@@ -1,0 +1,12 @@
+[package]
+name = "k3_bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+k3_aiRuntime = { path = "../k3_aiRuntime" }
+ov-channels = "0.2"
+
+[profile.release]
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,361 @@
+//! HERA benchmark init. All runs are fail-fast: no failed samples are dropped.
+mod graph;
+mod rvv;
+
+use graph::Slot;
+use k3_aiRuntime::fronted::{
+    K3_AI_IOC_NODE_STEP, K3_AI_MAX_TAKE, K3_AI_TAKE_READY_WAIT_FOREVER, K3_CHANNEL_COUNT,
+    K3_CHANNEL_RECIVERID, K3AiCompleteNodeParam, K3AiNodeStepParam, current_thread_cpus,
+    kd_uring::{UringChannel, build_channel, start_executors, stop_executors, submit_graph},
+    set_current_thread_affinity,
+};
+use ov_channels::{ChannelId, Receiver, SharedMemory};
+use std::{
+    fs::File,
+    os::{
+        fd::AsRawFd,
+        raw::{c_int, c_ulong},
+    },
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+unsafe extern "C" {
+    fn ioctl(fd: c_int, cmd: c_ulong, arg: usize) -> c_int;
+}
+
+const SET_POLICY: c_ulong = 0x4B33_00B0;
+const WATCHDOG: Duration = Duration::from_secs(8);
+
+struct Config {
+    cpu: usize,
+    executors: usize,
+    warm: usize,
+    samples: usize,
+    len: usize,
+    reps: usize,
+    policies: Vec<usize>,
+    cases: Vec<usize>,
+}
+
+impl Config {
+    fn load() -> Self {
+        let parse = |v: &str| v.trim().parse::<usize>().expect("invalid HB option");
+        let list = |v: &str| v.split(',').map(parse).collect::<Vec<_>>();
+        let cfg = Self {
+            cpu: parse(option_env!("HB_CPU").unwrap_or("4")),
+            executors: parse(option_env!("HB_EXEC").unwrap_or("4")),
+            warm: parse(option_env!("HB_WARM").unwrap_or("5")),
+            samples: parse(option_env!("HB_N").unwrap_or("30")),
+            len: parse(option_env!("HB_LEN").unwrap_or("1024")),
+            reps: parse(option_env!("HB_REPS").unwrap_or("8")),
+            policies: list(option_env!("HB_POLICIES").unwrap_or("0,1,2,3")),
+            cases: list(option_env!("HB_CASES").unwrap_or("1,2,24,3,4")),
+        };
+        assert!((1..=8).contains(&cfg.executors));
+        assert!(
+            cfg.cpu > 0
+                && cfg.cpu <= 16 - cfg.executors
+                && (cfg.cpu >= 8 || cfg.cpu + cfg.executors <= 8)
+        );
+        assert!(cfg.warm <= 100_000 && (1..=100_000).contains(&cfg.samples));
+        assert!((1..=32768).contains(&cfg.len) && (1..=4096).contains(&cfg.reps));
+        assert!(cfg.policies.iter().all(|&s| s <= 11));
+        assert!(cfg.cases.iter().all(|d| matches!(d, 1..=4 | 24)));
+        cfg
+    }
+}
+
+fn bind(id: usize) {
+    set_current_thread_affinity(id).expect("pin");
+    assert_eq!(current_thread_cpus(), vec![id]);
+    rvv::check_cpu(id);
+}
+
+#[derive(Default)]
+#[repr(align(128))]
+struct Stats {
+    width: AtomicUsize,
+    nodes: AtomicUsize,
+    batches: AtomicUsize,
+    max_taken: AtomicUsize,
+    steps: AtomicUsize,
+}
+
+struct Work {
+    slots: Vec<Slot>,
+    stats: Vec<Stats>,
+    stop: AtomicBool,
+}
+
+impl Work {
+    fn worker(&self, dev: File, index: usize, cpu: usize) {
+        bind(cpu);
+        let stats = &self.stats[index];
+        let width = rvv::width();
+        stats.width.store(width, Ordering::Release);
+        // Reuse the two fixed arrays in the UABI struct. In particular, no
+        // allocation or free is required per batch on the executor CPU.
+        let mut step = K3AiNodeStepParam {
+            max_take: K3_AI_MAX_TAKE as u32,
+            timeout_us: K3_AI_TAKE_READY_WAIT_FOREVER,
+            ..Default::default()
+        };
+        loop {
+            // Account before entering NODE_STEP: it can publish completion and
+            // then block until the first submit of the *next* measurement.
+            if step.complete_count != 0 {
+                stats.steps.fetch_add(1, Ordering::Release);
+            }
+            step.taken_count = 0;
+            // SAFETY: the private stack slot stays live and exclusively
+            // borrowed for the full synchronous ioctl, including its wait.
+            let rc = unsafe {
+                ioctl(
+                    dev.as_raw_fd(),
+                    K3_AI_IOC_NODE_STEP as c_ulong,
+                    (&mut step as *mut K3AiNodeStepParam) as usize,
+                )
+            };
+            assert_eq!(rc, 0, "NODE_STEP");
+            step.complete_count = 0;
+            let size = step.taken_count as usize;
+            if size == 0 {
+                if self.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                continue;
+            }
+            assert!(size <= K3_AI_MAX_TAKE);
+            stats.nodes.fetch_add(size, Ordering::Relaxed);
+            stats.batches.fetch_add(1, Ordering::Relaxed);
+            stats.max_taken.fetch_max(size, Ordering::Relaxed);
+            for (i, node) in step.taken[..size].iter().enumerate() {
+                let (token, id) = (node.user_token, node.node_id);
+                let slot = token as usize % self.slots.len();
+                self.slots[slot].run(token, id as usize);
+                step.completes[i] = K3AiCompleteNodeParam {
+                    user_token: token,
+                    node_id: id,
+                    status: 0,
+                    reserved0: 0,
+                };
+            }
+            step.complete_count = size as u32;
+        }
+        rvv::check_cpu(cpu);
+        assert_eq!(rvv::width(), width);
+    }
+
+    fn reset_stats(&self) -> [usize; 4] {
+        let mut totals = [0; 4];
+        for s in &self.stats {
+            totals[3] += s.steps.swap(0, Ordering::AcqRel);
+            totals[0] += s.nodes.swap(0, Ordering::AcqRel);
+            totals[1] += s.batches.swap(0, Ordering::AcqRel);
+            totals[2] = totals[2].max(s.max_taken.swap(0, Ordering::AcqRel));
+        }
+        totals
+    }
+
+    fn phase(
+        &self,
+        ch: &UringChannel,
+        receiver: &Receiver<'_>,
+        next: &mut u32,
+        n: usize,
+    ) -> (Vec<u64>, u64) {
+        let mut latency = Vec::with_capacity(n);
+        let mut active = vec![None; self.slots.len()];
+        let mut sent = 0;
+        let mut completed = 0;
+        let mut spins = 0u32;
+        let mut elapsed = 0;
+        let mut start = None;
+        loop {
+            for (i, state) in active.iter_mut().enumerate() {
+                if sent == n {
+                    break;
+                }
+                if state.is_some() {
+                    continue;
+                }
+                // Low bits select an exclusively owned flight slot. The upper
+                // bits never repeat, including across warmups and graph types.
+                *next = next.checked_add(4).expect("token overflow");
+                let token = *next + i as u32;
+                let entry = self.slots[i].blob.submit_entry(token);
+                let t0 = Instant::now();
+                start.get_or_insert(t0);
+                *state = Some((token, t0));
+                submit_graph(ch, &entry).expect("SUBMIT_GRAPH");
+                sent += 1;
+            }
+            if completed == n {
+                break;
+            }
+            let Some(msg) = receiver.try_recv() else {
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(1024) {
+                    let now = Instant::now();
+                    for (token, stamp) in active.iter().flatten() {
+                        assert!(
+                            now.duration_since(*stamp) < WATCHDOG,
+                            "timeout token={token}"
+                        );
+                    }
+                }
+                std::hint::spin_loop();
+                continue;
+            };
+            let observed = Instant::now();
+            let data = msg.as_data().expect("need v5 completion");
+            assert!(data.len() >= 8);
+            let token = u32::from_le_bytes(data[..4].try_into().unwrap());
+            let status = u32::from_le_bytes(data[4..8].try_into().unwrap());
+            assert_eq!(status, 0, "failed token={token}");
+            let i = token as usize % active.len();
+            let (expected, t0) = active[i].take().expect("spurious completion");
+            assert_eq!(token, expected);
+            let dt = observed.duration_since(t0);
+            assert!(dt < WATCHDOG, "late completion token={token}");
+            latency.push(dt.as_nanos() as u64);
+            completed += 1;
+            if completed == n {
+                elapsed = observed.duration_since(start.unwrap()).as_nanos() as u64;
+            }
+            self.slots[i].verify(token);
+        }
+        assert!(receiver.try_recv().is_none(), "unexpected extra completion");
+        (latency, elapsed)
+    }
+}
+
+fn percentile(v: &[u64], p: usize) -> u64 {
+    v[(v.len() * p).div_ceil(100) - 1]
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut v = !0u32;
+    for &b in data {
+        v ^= u32::from(b);
+        for _ in 0..8 {
+            v = (v >> 1) ^ ((0u32.wrapping_sub(v & 1)) & 0xedb88320);
+        }
+    }
+    !v
+}
+
+fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_>, next: &mut u32) {
+    let (d, w) = if case == 24 { (2, 4) } else { (case, 1) };
+    let (c, e, n, l, r, warm) = (
+        cfg.cpu,
+        cfg.executors,
+        cfg.samples,
+        cfg.len,
+        cfg.reps,
+        cfg.warm,
+    );
+    let dev = ch.try_clone_dev().unwrap();
+    let pool = Arc::new(Work {
+        slots: (0..w).map(|i| Slot::new(d, i, l, r)).collect(),
+        stats: (0..e).map(|_| Stats::default()).collect(),
+        stop: AtomicBool::new(false),
+    });
+    start_executors(&dev).unwrap();
+    let workers: Vec<_> = (0..e)
+        .map(|i| {
+            let fd = dev.try_clone().unwrap();
+            let work = pool.clone();
+            thread::spawn(move || work.worker(fd, i, c + i))
+        })
+        .collect();
+    let started = Instant::now();
+    while pool
+        .stats
+        .iter()
+        .any(|s| s.width.load(Ordering::Acquire) == 0)
+    {
+        assert!(started.elapsed() < WATCHDOG, "pool startup timeout");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let v = pool.stats[0].width.load(Ordering::Acquire);
+    assert!(
+        pool.stats
+            .iter()
+            .all(|s| s.width.load(Ordering::Acquire) == v)
+    );
+    for &s in &cfg.policies {
+        // This private, process-local bench ioctl takes a value, not a pointer.
+        let rc = unsafe { ioctl(dev.as_raw_fd(), SET_POLICY, s) };
+        assert_eq!(rc, 0, "SET_POLICY s={s}");
+        pool.phase(ch, receiver, next, warm);
+        let [warm_nodes, ..] = pool.reset_stats();
+        assert_eq!(warm_nodes, warm * pool.slots[0].nodes());
+        let (mut latency, elapsed) = pool.phase(ch, receiver, next, n);
+        let [nodes, batches, max_taken, steps] = pool.reset_stats();
+        assert_eq!(nodes, n * pool.slots[0].nodes());
+        assert_eq!(steps, batches);
+        assert!(batches > 0 && max_taken > 0 && elapsed > 0);
+        latency.sort_unstable();
+        let (p50, p99, max) = (
+            percentile(&latency, 50),
+            percentile(&latency, 99),
+            latency[n - 1],
+        );
+        let line = format!(
+            "HB1,{d},{w},{s},{n},{c},{e},{v},{l},{r},{warm},{p50},{p99},{max},{elapsed},{nodes},{batches},{max_taken},{steps}"
+        );
+        let check = crc32(line.as_bytes());
+        for _ in 0..3 {
+            println!("{line},{check:08x}");
+        }
+    }
+    pool.stop.store(true, Ordering::Release);
+    stop_executors(&dev).unwrap();
+    for handle in workers {
+        handle.join().unwrap();
+    }
+}
+
+fn park() -> ! {
+    loop {
+        thread::sleep(Duration::from_secs(60));
+    }
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|e| {
+        println!("HERA_BOARD_DONE FAIL {e}");
+        park();
+    }));
+    let cfg = Config::load();
+    bind(0);
+    let ch = build_channel().unwrap();
+    // A single consumer owns completion processing. Do not concurrently call
+    // wait_graph_complete: out-of-order deliveries go directly to their slot.
+    let shm = unsafe { SharedMemory::<K3_CHANNEL_COUNT>::at(ch.shared.user_va) };
+    let receiver = shm.receiver(ChannelId::new(K3_CHANNEL_RECIVERID)).unwrap();
+    let mut next = 0;
+    println!("HB_START cases={:?} policies={:?}", cfg.cases, cfg.policies);
+    for &case in &cfg.cases {
+        run_case(&cfg, case, &ch, &receiver, &mut next);
+    }
+    println!("HERA_BOARD_DONE PASS");
+    park();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn checksum_and_quantile() {
+        assert_eq!(super::crc32(b"123456789"), 0xcbf43926);
+        let v: Vec<_> = (1..=101).collect();
+        assert_eq!(super::percentile(&v, 50), 51);
+        assert_eq!(super::percentile(&v, 99), 100);
+    }
+}

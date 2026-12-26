@@ -1,7 +1,6 @@
 //! 矩阵乘法算子。
 
 use core::default::Default;
-use core::fmt::Debug;
 use core::marker::Copy;
 use core::mem::size_of;
 use core::ops::{Add, Mul};
@@ -114,10 +113,8 @@ fn x100<T>(_parameter: MatmulParameter<'_, T>) -> Result<(), BackendErr> {
 /// CPU fallback matmul 实现。
 fn cpu<T>(parameter: MatmulParameter<'_, T>) -> Result<(), BackendErr>
 where
-    T: Debug + Default + Copy + Add<Output = T> + Mul<Output = T>,
+    T: Default + Copy + Add<Output = T> + Mul<Output = T>,
 {
-    error!("run mutmal in cpu");
-
     let attr = &parameter.attr;
     let m = attr.m as usize;
     let n = attr.n as usize;
@@ -158,23 +155,6 @@ where
         }
     }
 
-    ///TODO: 后面必须实现写回同步
-
-    log::error!("[kernel backend matmul: log]:");
-    log::error!("  shape: {}x{} @ {}x{} -> {}x{}", m, k, k, n, m, n);
-    log::error!("  batch: {}", batch);
-
-    // 打印计算结果
-    log::error!("  cpu matmul output ({}x{}):", m, n);
-    for i in 0..m {
-        let mut row_str = alloc::format!("    [");
-        for j in 0..n {
-            let out_idx = i * out_row_stride + j * out_col_stride;
-            row_str.push_str(&alloc::format!(" {:?}", parameter.out[out_idx]));
-        }
-        row_str.push_str(" ]");
-        log::error!("{}", row_str);
-    }
-
+    // Validate outputs in the caller, not by formatting whole matrices on UART.
     Ok(())
 }

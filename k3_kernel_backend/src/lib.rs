@@ -108,9 +108,11 @@ pub unsafe extern "C" fn k3_run_kernel(node: &AiGraphNode) -> i32 {
         attr_size: desc.attr_size,
     };
 
-    error!(
+    log::trace!(
         "k3_run_kernel: node_id={}, op={:?}, target_hint={}",
-        node.node_id, desc.op, desc.target_hint.0
+        node.node_id,
+        desc.op,
+        desc.target_hint.0
     );
 
     let result = match desc.op {

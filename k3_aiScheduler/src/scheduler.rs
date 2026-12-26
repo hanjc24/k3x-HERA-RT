@@ -17,13 +17,17 @@
 use crate::{K3SchedulerOps, kd_kring::TaskLink};
 use alloc::sync::Arc;
 use alloc::{collections::vec_deque::VecDeque, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use k3_aiUabi::error::SchedulerErr;
 use k3_aiUabi::{AiExecPath, AiGraphNode};
 use k3_kernel_backend::k3_run_kernel;
 use log::error;
 use ov_channels::{Message, Sender};
 use spin::Mutex;
+
+/// ov-channels has one write cursor, not a multi-producer reservation.
+/// All jobs targeting the same completion ring must share this gate.
+pub type CompletionGate = Arc<Mutex<()>>;
 
 /// 同时运行的调度 worker 数量。
 ///
@@ -35,6 +39,8 @@ pub const WORKER_COUNT: usize = 4;
 struct GraphState {
     /// `remaining[node_id]`：该节点还有多少未满足的前驱。
     remaining: Vec<usize>,
+    // XOR of unfinished predecessor IDs. At 2 -> 1 this names the last one.
+    pending_xor: Vec<u32>,
     /// 已完成节点数。
     done: usize,
     /// completion 是否已经回写过（保证只回写一次）。
@@ -55,10 +61,16 @@ struct GraphJob {
     exec_paths: Vec<AiExecPath>,
     /// 每个节点的关键路径长度（节点数），越大越优先派发。
     priority: Vec<u32>,
+    wide: bool,
+    // Advisory only. Queue selection must never acquire the graph state lock.
+    unlocks: Arc<[AtomicUsize]>,
     /// 运行期状态。
     state: Mutex<GraphState>,
     /// completion 发送器，发出后置空，避免重复通知。
     complete_sender: Mutex<Option<Sender<'static>>>,
+    completion_gate: CompletionGate,
+    // Drop after sender and after the last queued/running worker releases its Arc.
+    _resources: alloc::boxed::Box<dyn Send + Sync>,
 }
 
 /// 全局 ready 队列里的一项：某个图的某个节点已就绪。
@@ -70,13 +82,16 @@ struct NodeTask {
 }
 
 /// 全局节点级 ready 队列，所有 worker 共享（只放 KernelScheduled 节点）。
-/// 用 Vec 保存，出队时按 priority 取最大（同优先级按入队先后）。
+/// 同分时按入队先后。等待人数只用于估计并行需求，不参与正确性判断。
 static NODE_QUEUE: Mutex<Vec<NodeTask>> = Mutex::new(Vec::new());
+static WAITING_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 /// 一个已就绪、等待用户态执行线程来取的 DirectInline 节点。
 struct DirectTask {
+    wide: bool,
     pid: u32,
     user_token: u32,
+    unlocks: Arc<[AtomicUsize]>,
     node_id: u32,
     /// 关键路径长度（越大越先派发）。
     priority: u32,
@@ -93,7 +108,7 @@ struct InFlight {
 }
 
 /// 就绪的 DirectInline 节点队列（照提交进程 pid 归属）。
-/// 出队时按 priority 取最大（同优先级按入队先后）。
+/// 领取时按当前并行需求、关键路径和解锁收益排序，同分 FIFO。
 static DIRECT_QUEUE: Mutex<Vec<DirectTask>> = Mutex::new(Vec::new());
 
 /// 已被用户线程取走、尚未回报完成的 DirectInline 节点。
@@ -111,6 +126,31 @@ static SCHED_OPS: Mutex<Option<Arc<dyn K3SchedulerOps>>> = Mutex::new(None);
 /// worker 是否已经启动。
 static WORKERS_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// O(V+E) once. Each successor contributes once, initially or on 2 -> 1.
+fn unlock_index(succ: &[Vec<u32>], indegree: &[usize]) -> (Vec<u32>, Arc<[AtomicUsize]>) {
+    let mut pending = vec![0; succ.len()];
+    let gains: Arc<[AtomicUsize]> = (0..succ.len()).map(|_| AtomicUsize::new(0)).collect();
+    for (from, edges) in succ.iter().enumerate() {
+        for &to in edges {
+            pending[to as usize] ^= from as u32;
+            if indegree[to as usize] == 1 {
+                gains[from].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    (pending, gains)
+}
+
+// When there are fewer ready nodes than consumers, expose more parallelism.
+// Otherwise protect the longest remaining chain. Ties use the queue index.
+fn rank(depth: u32, gain: usize, scarce: bool) -> (usize, usize) {
+    if scarce {
+        (gain, depth as usize)
+    } else {
+        (depth as usize, gain)
+    }
+}
+
 impl GraphJob {
     /// 回写 completion；重复调用只会生效一次。
     fn notify(&self, state: &mut GraphState, success: bool) {
@@ -126,13 +166,18 @@ impl GraphJob {
         let mut payload = [0u8; 8];
         payload[0..4].copy_from_slice(&self.user_token.to_le_bytes());
         payload[4..8].copy_from_slice(&if success { 0u32 } else { 1u32 }.to_le_bytes());
-        if sender.try_send(&Message::data(&payload)).is_ok() {
+        let message = Message::data(&payload);
+        let result = {
+            let _producer = self.completion_gate.lock();
+            sender.try_send(&message)
+        };
+        if result.is_err() {
+            error!("Can't notificate caller! token={}", self.user_token);
+        } else if !success || !cfg!(feature = "bench-quiet") {
             error!(
                 "task completed, token={}, success={}",
                 self.user_token, success
             );
-        } else {
-            error!("Can't notificate caller! token={}", self.user_token);
         }
     }
 
@@ -145,10 +190,16 @@ impl GraphJob {
 
         let mut newly_ready = Vec::new();
         for &next in &self.succ[node_id as usize] {
-            let remaining = &mut state.remaining[next as usize];
-            *remaining -= 1;
-            if *remaining == 0 {
-                newly_ready.push(next);
+            let i = next as usize;
+            state.pending_xor[i] ^= node_id;
+            state.remaining[i] -= 1;
+            match state.remaining[i] {
+                0 => newly_ready.push(next),
+                1 => {
+                    let last = state.pending_xor[i] as usize;
+                    self.unlocks[last].fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
         }
 
@@ -252,22 +303,33 @@ fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
     if ready.is_empty() {
         return;
     }
+    // Serialize publication with teardown. A worker may finish after cancellation.
+    let jobs = JOBS.lock();
+    if !jobs.iter().any(|(_, _, current)| Arc::ptr_eq(current, job)) || job.is_notified() {
+        return;
+    }
     // DirectInline 节点从派发时刻开始计时；没有时钟就退化成不设超时。
     let deadline_ns = current_ops()
         .map(|ops| ops.now_ns().saturating_add(DIRECT_INLINE_TIMEOUT_NS))
         .unwrap_or(0);
+    let mut kernel = false;
+    let mut direct = false;
     for node_id in order_ready(job, ready) {
         let path = job.exec_paths[node_id as usize];
         let priority = job.priority.get(node_id as usize).copied().unwrap_or(0);
         if path == AiExecPath::DIRECT_INLINE {
+            direct = true;
             DIRECT_QUEUE.lock().push(DirectTask {
+                wide: job.wide,
                 pid: job.pid,
                 user_token: job.user_token,
+                unlocks: job.unlocks.clone(),
                 node_id,
                 priority,
                 deadline_ns,
             });
         } else {
+            kernel = true;
             NODE_QUEUE.lock().push(NodeTask {
                 job: job.clone(),
                 node_id,
@@ -275,8 +337,9 @@ fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
             });
         }
     }
+    drop(jobs);
     if let Some(ops) = current_ops() {
-        ops.notify_workers();
+        ops.notify_ready(kernel, direct);
     }
 }
 
@@ -305,7 +368,9 @@ pub fn run_graph(
     user_token: u32,
     caller: alloc::boxed::Box<dyn K3SchedulerOps>,
     complete_sender: Sender<'static>,
+    completion_gate: CompletionGate,
     tasklink: TaskLink,
+    resources: alloc::boxed::Box<dyn Send + Sync>,
 ) -> Result<(), SchedulerErr> {
     let ops: Arc<dyn K3SchedulerOps> = Arc::from(caller);
     ensure_workers(&ops);
@@ -326,19 +391,25 @@ pub fn run_graph(
     }
 
     let priority = compute_priority(&tasklink.succ)?;
+    let (pending_xor, unlocks) = unlock_index(&tasklink.succ, &tasklink.indegree);
     let job = Arc::new(GraphJob {
+        wide: wide_frontier(&tasklink.indegree, &priority, &exec_paths),
         user_token,
         pid: tasklink.pid,
         nodes,
         succ: tasklink.succ.clone(),
         exec_paths,
         priority,
+        unlocks,
         state: Mutex::new(GraphState {
             remaining: tasklink.indegree.clone(),
+            pending_xor,
             done: 0,
             notified: false,
         }),
         complete_sender: Mutex::new(Some(complete_sender)),
+        completion_gate,
+        _resources: resources,
     });
 
     // 空图：直接回写完成，不需要 worker。
@@ -374,10 +445,14 @@ pub fn run_graph(
 /// 从内核 ready 队列取优先级最高的任务（同优先级按入队先后）。
 fn pop_kernel_task() -> Option<NodeTask> {
     let mut queue = NODE_QUEUE.lock();
+    let scarce = queue.len() < WAITING_WORKERS.load(Ordering::Relaxed) + 1;
     let pos = queue
         .iter()
         .enumerate()
-        .max_by_key(|(i, task)| (task.priority, core::cmp::Reverse(*i)))
+        .max_by_key(|(i, task)| {
+            let gain = task.job.unlocks[task.node_id as usize].load(Ordering::Relaxed);
+            (rank(task.priority, gain, scarce), core::cmp::Reverse(*i))
+        })
         .map(|(i, _)| i)?;
     Some(queue.remove(pos))
 }
@@ -390,7 +465,11 @@ pub fn worker(worker_id: usize) {
             Some(task) => execute_node(worker_id, task),
             // 队列为空：阻塞等待新节点入队，不再空转占用 CPU。
             None => match current_ops() {
-                Some(ops) => ops.wait_for_work(&|| !NODE_QUEUE.lock().is_empty()),
+                Some(ops) => {
+                    WAITING_WORKERS.fetch_add(1, Ordering::Relaxed);
+                    ops.wait_for_work(&|| !NODE_QUEUE.lock().is_empty());
+                    WAITING_WORKERS.fetch_sub(1, Ordering::Relaxed);
+                }
                 None => core::hint::spin_loop(),
             },
         }
@@ -400,6 +479,9 @@ pub fn worker(worker_id: usize) {
 /// 执行单个节点，并在完成后推进后继节点的依赖计数。
 fn execute_node(worker_id: usize, task: NodeTask) {
     let job = task.job;
+    if job.is_notified() {
+        return;
+    }
     let node_id = task.node_id;
 
     let Some(node) = job.nodes[node_id as usize] else {
@@ -407,13 +489,11 @@ fn execute_node(worker_id: usize, task: NodeTask) {
             "scheduler: node_id={} 不在图里，丢弃 token={}",
             node_id, job.user_token
         );
-        job.fail();
-        if job.is_notified() {
-            unregister_job(&job);
-        }
+        fail_job(&job);
         return;
     };
 
+    #[cfg(not(feature = "bench-quiet"))]
     error!(
         "run node: worker={}, node_id={}, op={:?}",
         worker_id, node_id, node.desc.op
@@ -424,13 +504,11 @@ fn execute_node(worker_id: usize, task: NodeTask) {
             "k3_run_kernel failed: worker={}, node_id={}, ret={}",
             worker_id, node_id, ret
         );
-        job.fail();
-        if job.is_notified() {
-            unregister_job(&job);
-        }
+        fail_job(&job);
         return;
     }
 
+    #[cfg(not(feature = "bench-quiet"))]
     error!(
         "k3_run_kernel success: worker={}, node_id={}",
         worker_id, node_id
@@ -446,6 +524,7 @@ fn execute_node(worker_id: usize, task: NodeTask) {
 }
 
 /// 按 `(pid, token)` 查找进行中的图。
+#[cfg(test)]
 fn find_job(pid: u32, user_token: u32) -> Option<Arc<GraphJob>> {
     JOBS.lock()
         .iter()
@@ -458,10 +537,17 @@ fn fail_job(job: &Arc<GraphJob>) {
     let (pid, user_token) = (job.pid, job.user_token);
     // A snapshot may outlive its token. Keep the registry stable until old
     // queue entries are removed, before publishing the failure to the caller.
-    let jobs = JOBS.lock();
-    if !jobs.iter().any(|(_, _, current)| Arc::ptr_eq(current, job)) {
+    let mut jobs = JOBS.lock();
+    let Some(index) = jobs
+        .iter()
+        .position(|(_, _, current)| Arc::ptr_eq(current, job))
+    else {
         return;
-    }
+    };
+    jobs.swap_remove(index);
+    NODE_QUEUE
+        .lock()
+        .retain(|task| !Arc::ptr_eq(&task.job, job));
     DIRECT_QUEUE
         .lock()
         .retain(|t| !(t.pid == pid && t.user_token == user_token));
@@ -470,7 +556,19 @@ fn fail_job(job: &Arc<GraphJob>) {
         .retain(|t| !(t.pid == pid && t.user_token == user_token));
     drop(jobs);
     job.fail();
-    unregister_job(job);
+}
+
+/// Called after the last submitting thread has exited or committed exec.
+pub fn retire_process(pid: u32) {
+    let jobs: Vec<_> = JOBS
+        .lock()
+        .iter()
+        .filter(|(p, _, _)| *p == pid)
+        .map(|(_, _, job)| job.clone())
+        .collect();
+    for job in jobs {
+        fail_job(&job);
+    }
 }
 
 /// 回收超时 / 进程已退出的图。由内核周期调用（约 50ms 一次）。
@@ -513,28 +611,104 @@ pub fn reap(now_ns: u64, pid_alive: &dyn Fn(u32) -> bool) {
     }
 }
 
-/// 取至多 `max` 个当前 pid 的就绪 DirectInline 节点（FIFO）。
+/// Compatibility entry for a single requesting executor.
 pub fn take_direct_ready_batch(pid: u32, max: usize) -> Vec<(u32, u32)> {
+    take_direct_for_consumers(pid, max, 1)
+}
+
+/// `consumers` includes this requester. Count and claim under the same lock.
+pub fn take_direct_for_consumers(pid: u32, max: usize, consumers: usize) -> Vec<(u32, u32)> {
+    take_direct_policy(pid, max, consumers, 3)
+}
+
+// Width threshold is one full ABI batch. Never alter mixed paths or long chains.
+fn wide_frontier(indegree: &[usize], depth: &[u32], paths: &[AiExecPath]) -> bool {
+    indegree.iter().filter(|&&d| d == 0).count() >= k3_aiUabi::K3_AI_MAX_TAKE
+        && depth.iter().all(|&d| d <= 2)
+        && paths.iter().all(|&p| p == AiExecPath::DIRECT_INLINE)
+}
+
+/// Per-request DirectInline selection; no global policy or changes to kernel workers.
+/// 0: FIFO/1 (actual enqueue order); 1/4/5/6: static CP capped at 8/2/4/16;
+/// 2: static CP with fair share; 3: P1; 7: P1 ranking and fair share only.
+/// 8: static CP/1; 9: FIFO/8; 10: P1 with a single-claim fast path for wide waves.
+/// Unknown selectors retain P1. Fixed caps never wait for a full batch.
+/// FIFO refers to dequeue order: all policies share `order_ready`'s static
+/// pre-sort of simultaneously ready nodes, not the original graph ID order.
+pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -> Vec<(u32, u32)> {
     let mut taken = Vec::new();
     if max == 0 {
         return taken;
     }
 
     let mut tasks = Vec::new();
-    {
-        let mut queue = DIRECT_QUEUE.lock();
-        while tasks.len() < max {
-            // 该 pid 下优先级最高者；同优先级取最早入队的（Reverse(index) 取 max）。
-            let pos = queue
-                .iter()
-                .enumerate()
-                .filter(|(_, task)| task.pid == pid)
-                .max_by_key(|(i, task)| (task.priority, core::cmp::Reverse(*i)))
-                .map(|(i, _)| i);
-            let Some(pos) = pos else {
-                break;
-            };
-            tasks.push(queue.remove(pos));
+    // Keep the queue locked across transfer so cancellation cannot miss a node.
+    let mut queue = DIRECT_QUEUE.lock();
+    // Avoid scanning/removing a whole batch before any other executor can
+    // participate. Honor the oldest per-PID task; never index by user token.
+    if policy == 10 {
+        let Some(i) = queue.iter().position(|t| t.pid == pid) else {
+            return taken;
+        };
+        if queue[i].wide {
+            let task = queue.remove(i);
+            INFLIGHT.lock().push(InFlight {
+                pid,
+                user_token: task.user_token,
+                node_id: task.node_id,
+                deadline_ns: task.deadline_ns,
+            });
+            return vec![(task.user_token, task.node_id)];
+        }
+    }
+    let ready = queue.iter().filter(|t| t.pid == pid).count();
+    let consumers = consumers.max(1);
+    let cap = match policy {
+        0 | 8 => 1,
+        1 | 9 => 8,
+        4 => 2,
+        5 => 4,
+        6 => 16,
+        _ => (ready / consumers).max(1),
+    };
+    let limit = max.min(cap).min(ready);
+    let dynamic = !matches!(policy, 0..=2 | 4..=6 | 8 | 9);
+    let cut_batch = dynamic && policy != 7;
+    let scarce = ready < consumers;
+    let mut batch_depth = None;
+    while tasks.len() < limit {
+        let best = queue
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.pid == pid)
+            .map(|(i, t)| {
+                let (score, gain) = if dynamic {
+                    let gain = t.unlocks[t.node_id as usize].load(Ordering::Relaxed);
+                    (rank(t.priority, gain, scarce), gain)
+                } else {
+                    let depth = if matches!(policy, 0 | 9) {
+                        0
+                    } else {
+                        t.priority
+                    };
+                    ((depth as usize, 0), 0)
+                };
+                (score, core::cmp::Reverse(i), gain)
+            })
+            .max();
+        let Some((_, core::cmp::Reverse(pos), gain)) = best else {
+            break;
+        };
+        let depth = queue[pos].priority;
+        // The runtime reports only after the whole batch. Never bury an
+        // immediate unlock behind other work or mix shorter paths into it.
+        if cut_batch && batch_depth.is_some_and(|d| d != depth || gain != 0) {
+            break;
+        }
+        batch_depth = Some(depth);
+        tasks.push(queue.remove(pos));
+        if cut_batch && gain != 0 {
+            break;
         }
     }
 
@@ -579,12 +753,20 @@ pub fn complete_direct_node(
     node_id: u32,
     success: bool,
 ) -> Result<(), SchedulerErr> {
-    let job = find_job(pid, user_token).ok_or(SchedulerErr::InvalidGraph)?;
-
-    // 节点已经被用户线程取走并开始执行：从 INFLIGHT 中移除。
-    INFLIGHT
-        .lock()
-        .retain(|t| !(t.pid == pid && t.user_token == user_token && t.node_id == node_id));
+    let jobs = JOBS.lock();
+    let job = jobs
+        .iter()
+        .find(|(p, t, _)| *p == pid && *t == user_token)
+        .map(|(_, _, job)| job.clone())
+        .ok_or(SchedulerErr::InvalidGraph)?;
+    let mut inflight = INFLIGHT.lock();
+    let index = inflight
+        .iter()
+        .position(|t| t.pid == pid && t.user_token == user_token && t.node_id == node_id)
+        .ok_or(SchedulerErr::InvalidGraph)?;
+    inflight.swap_remove(index);
+    drop(inflight);
+    drop(jobs);
 
     if job
         .nodes
@@ -602,7 +784,7 @@ pub fn complete_direct_node(
         let newly_ready = job.complete_node(node_id);
         dispatch_ready(&job, newly_ready);
     } else {
-        job.fail();
+        fail_job(&job);
     }
 
     if job.is_notified() {
@@ -616,27 +798,233 @@ pub fn complete_direct_node(
 mod tests {
     use super::*;
 
+    static REGISTRY_TEST: Mutex<()> = Mutex::new(());
+
+    fn enqueue_direct(indegree: Vec<usize>, succ: Vec<Vec<u32>>) -> Arc<GraphJob> {
+        let roots = initial_ready(&indegree);
+        let mut job = job_with(indegree, succ);
+        Arc::get_mut(&mut job)
+            .unwrap()
+            .exec_paths
+            .fill(AiExecPath::DIRECT_INLINE);
+        JOBS.lock().push((job.pid, job.user_token, job.clone()));
+        dispatch_ready(&job, roots);
+        job
+    }
+
+    #[test]
+    fn wide_wave_is_scoped_to_shallow_direct_graphs() {
+        let mut paths = vec![AiExecPath::DIRECT_INLINE; 17];
+        let mut degrees = vec![0; 17];
+        degrees[16] = 16;
+        let mut depths = vec![2; 17];
+        depths[16] = 1;
+        assert!(wide_frontier(&degrees, &depths, &paths));
+        depths[0] = 3;
+        assert!(!wide_frontier(&degrees, &depths, &paths));
+        depths[0] = 2;
+        paths[16] = AiExecPath::KERNEL_SCHEDULED;
+        assert!(!wide_frontier(&degrees, &depths, &paths));
+        paths[16] = AiExecPath::DIRECT_INLINE;
+        degrees[0] = 1;
+        assert!(!wide_frontier(&degrees, &depths, &paths));
+    }
+
+    #[test]
+    fn wide_single_claim_is_pid_local_and_cancel_safe() {
+        let _serial = REGISTRY_TEST.lock();
+        let mut job = job_with(vec![0; 16], vec![vec![]; 16]);
+        let inner = Arc::get_mut(&mut job).unwrap();
+        inner.exec_paths.fill(AiExecPath::DIRECT_INLINE);
+        inner.wide = true;
+        JOBS.lock().push((job.pid, job.user_token, job.clone()));
+        dispatch_ready(&job, (0..16).collect());
+        assert!(take_direct_policy(999, 16, 1, 10).is_empty());
+        assert!(take_direct_policy(job.pid, 0, 1, 10).is_empty());
+        assert_eq!(take_direct_policy(job.pid, 16, 1, 10), vec![(7, 0)]);
+        assert_eq!(direct_ready_count(job.pid), 15);
+        assert!(
+            INFLIGHT
+                .lock()
+                .iter()
+                .any(|t| t.pid == job.pid && t.node_id == 0)
+        );
+        retire_process(job.pid);
+        assert!(!has_direct_ready(job.pid));
+        assert!(!INFLIGHT.lock().iter().any(|t| t.pid == job.pid));
+    }
+
+    #[test]
+    fn policy_caps_and_fair_shares_never_exceed_request() {
+        let _serial = REGISTRY_TEST.lock();
+        for (policy, expected) in [1, 8, 5, 5, 2, 4, 16, 5].into_iter().enumerate() {
+            let job = enqueue_direct(vec![0; 21], vec![vec![]; 21]);
+            let take = |pid, max| take_direct_policy(pid, max, 4, policy as u32);
+            assert!(take(job.pid, 0).is_empty());
+            assert!(take(999, 16).is_empty());
+            let batch = take(job.pid, 16);
+            assert_eq!(batch.len(), expected, "policy={policy}");
+            assert_eq!(batch[0], (7, 0));
+            assert_eq!(take(job.pid, 1), vec![(7, expected as u32)]);
+            retire_process(job.pid);
+        }
+    }
+
+    #[test]
+    fn policy_fifo_preserves_earlier_enqueue_over_new_long_chain() {
+        let _serial = REGISTRY_TEST.lock();
+        for policy in 0..=7 {
+            let job = enqueue_direct(vec![0, 0, 1, 1], vec![vec![2], vec![], vec![3], vec![]]);
+            assert_eq!(take_direct_ready(job.pid), Some((7, 0)));
+            dispatch_ready(&job, job.complete_node(0));
+            let expected = if policy == 0 { 1 } else { 2 };
+            assert_eq!(
+                take_direct_policy(job.pid, 1, 1, policy),
+                vec![(7, expected)]
+            );
+            retire_process(job.pid);
+        }
+    }
+
+    #[test]
+    fn policy_ablation_separates_unlock_ranking_from_batch_cut() {
+        let _serial = REGISTRY_TEST.lock();
+        // 0,1 -> 3; 2 -> 4. Same depth, only 2 immediately unlocks a successor.
+        for (policy, expected) in [
+            (2, vec![(7, 0), (7, 1), (7, 2)]),
+            (3, vec![(7, 2)]),
+            (7, vec![(7, 2), (7, 0), (7, 1)]),
+            (u32::MAX, vec![(7, 2)]),
+        ] {
+            let job = enqueue_direct(
+                vec![0, 0, 0, 2, 1],
+                vec![vec![3], vec![3], vec![4], vec![], vec![]],
+            );
+            assert_eq!(take_direct_policy(job.pid, 16, 1, policy), expected);
+            retire_process(job.pid);
+        }
+    }
+
+    #[test]
+    fn short_supply_prefers_fanout_otherwise_long_chain() {
+        let _serial = REGISTRY_TEST.lock();
+        for (consumers, first) in [(3, 1), (2, 0)] {
+            let job = enqueue_direct(
+                vec![0, 0, 1, 1, 1, 1],
+                vec![vec![2], vec![3, 4], vec![5], vec![], vec![], vec![]],
+            );
+            assert_eq!(
+                take_direct_for_consumers(job.pid, 16, consumers),
+                vec![(7, first)]
+            );
+            retire_process(job.pid);
+        }
+    }
+
+    #[test]
+    fn queued_last_predecessor_becomes_urgent() {
+        let _serial = REGISTRY_TEST.lock();
+        let job = enqueue_direct(vec![0, 0, 0, 2], vec![vec![3], vec![3], vec![], vec![]]);
+        assert_eq!(take_direct_ready(job.pid), Some((7, 0)));
+        assert_eq!(job.unlocks[1].load(Ordering::Relaxed), 0);
+        assert!(job.complete_node(0).is_empty());
+        assert_eq!(job.unlocks[1].load(Ordering::Relaxed), 1);
+        assert_eq!(take_direct_ready_batch(job.pid, 16), vec![(7, 1)]);
+        retire_process(job.pid);
+    }
+
+    #[test]
+    fn shared_join_batches_but_does_not_absorb_shorter_work() {
+        let _serial = REGISTRY_TEST.lock();
+        let job = enqueue_direct(vec![0, 0, 0, 2], vec![vec![3], vec![3], vec![], vec![]]);
+        assert_eq!(take_direct_ready_batch(job.pid, 16), vec![(7, 0), (7, 1)]);
+        assert_eq!(take_direct_ready(job.pid), Some((7, 2)));
+        retire_process(job.pid);
+    }
+
+    #[test]
+    fn leaves_share_capacity_and_obey_request_limit() {
+        let _serial = REGISTRY_TEST.lock();
+        let job = enqueue_direct(vec![0; 8], vec![vec![]; 8]);
+        assert!(take_direct_for_consumers(999, 16, 1).is_empty());
+        assert!(take_direct_for_consumers(job.pid, 0, 1).is_empty());
+        assert_eq!(
+            take_direct_for_consumers(job.pid, 16, 3),
+            vec![(7, 0), (7, 1)]
+        );
+        assert_eq!(take_direct_for_consumers(job.pid, 3, 1).len(), 3);
+        assert_eq!(take_direct_for_consumers(job.pid, 16, 4).len(), 1);
+        retire_process(job.pid);
+    }
+
+    #[test]
+    fn kernel_workers_use_the_same_scarcity_rule() {
+        let _serial = REGISTRY_TEST.lock();
+        let job = job_with(
+            vec![0, 0, 1, 1, 1, 1],
+            vec![vec![2], vec![3, 4], vec![5], vec![], vec![], vec![]],
+        );
+        JOBS.lock().push((job.pid, job.user_token, job.clone()));
+        dispatch_ready(&job, vec![0, 1]);
+        WAITING_WORKERS.store(2, Ordering::Relaxed);
+        let first = pop_kernel_task().unwrap();
+        WAITING_WORKERS.store(0, Ordering::Relaxed);
+        assert_eq!(first.node_id, 1);
+        retire_process(job.pid);
+    }
+
     fn job_with(indegree: Vec<usize>, succ: Vec<Vec<u32>>) -> Arc<GraphJob> {
         let node_count = indegree.len();
         let priority = compute_priority(&succ).expect("test graph should be a DAG");
+        let (pending_xor, unlocks) = unlock_index(&succ, &indegree);
         Arc::new(GraphJob {
+            wide: false,
             user_token: 7,
             pid: 1,
             nodes: vec![None; node_count],
             succ,
             exec_paths: vec![AiExecPath::KERNEL_SCHEDULED; node_count],
             priority,
+            unlocks,
             state: Mutex::new(GraphState {
                 remaining: indegree,
+                pending_xor,
                 done: 0,
                 notified: false,
             }),
             complete_sender: Mutex::new(None),
+            completion_gate: CompletionGate::default(),
+            _resources: alloc::boxed::Box::new(()),
         })
     }
 
     #[test]
+    fn retiring_process_keeps_resources_until_running_worker_drops() {
+        let _serial = REGISTRY_TEST.lock();
+        let mut job = job_with(vec![0, 0, 0], vec![vec![], vec![], vec![]]);
+        let owner = Arc::new(());
+        let inner = Arc::get_mut(&mut job).unwrap();
+        inner.pid = 101;
+        inner.exec_paths[1] = AiExecPath::DIRECT_INLINE;
+        inner.exec_paths[2] = AiExecPath::DIRECT_INLINE;
+        inner._resources = alloc::boxed::Box::new(owner.clone());
+        JOBS.lock().push((job.pid, job.user_token, job.clone()));
+        dispatch_ready(&job, vec![0, 1, 2]);
+        assert_eq!(take_direct_ready(job.pid), Some((7, 1)));
+        retire_process(job.pid);
+        assert!(job.is_notified());
+        dispatch_ready(&job, vec![0, 1]);
+        assert!(!has_direct_ready(job.pid));
+        assert!(!NODE_QUEUE.lock().iter().any(|t| Arc::ptr_eq(&t.job, &job)));
+        assert!(!INFLIGHT.lock().iter().any(|t| t.pid == job.pid));
+        assert_eq!(Arc::strong_count(&owner), 2);
+        drop(job);
+        assert_eq!(Arc::strong_count(&owner), 1);
+    }
+
+    #[test]
     fn reap_checks_liveness_unlocked_and_skips_reused_token() {
+        let _serial = REGISTRY_TEST.lock();
         let old = job_with(vec![0], vec![vec![]]);
         let new = job_with(vec![0], vec![vec![]]);
         JOBS.lock().push((old.pid, old.user_token, old.clone()));
@@ -649,7 +1037,7 @@ mod tests {
         });
         assert!(!new.is_notified());
         assert!(find_job(new.pid, new.user_token).is_some());
-        reap(0, &|_| false);
+        reap(0, &|pid| pid != new.pid);
         assert!(new.is_notified());
         assert!(find_job(new.pid, new.user_token).is_none());
     }

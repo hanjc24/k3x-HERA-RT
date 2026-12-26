@@ -3,6 +3,9 @@ name = "k3_aiScheduler"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+bench-quiet = []
+
 [dependencies]
 dma-api = "0.8.1"
 ov-channels = { version = "0.2" }

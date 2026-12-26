@@ -7,8 +7,6 @@ extern crate alloc;
 pub mod kd_kring;
 pub mod scheduler;
 
-use core::{alloc::Layout, usize};
-
 /// 调度器需要的操作系统接口。
 pub trait K3SchedulerOps: Send + Sync {
     /// 从用户空间拷贝数据到内核空间。
@@ -23,15 +21,6 @@ pub trait K3SchedulerOps: Send + Sync {
     /// 调用者需确保 `user_va` 和 `len` 是有效的用户空间地址范围。
     unsafe fn copy_to_user(&self, user_va: u64, buf: &[u8]) -> Result<(), ()>;
 
-    /// 将用户虚拟地址映射为内核可访问的虚拟地址。
-    ///
-    /// 用于 tensor buffer pin 和地址转换。
-    /// 返回内核虚拟地址，失败返回 Err。
-    unsafe fn map_user_to_kernel(&self, user_va: u64, len: usize) -> Result<u64, ()>;
-
-    /// 取消用户地址到内核地址的映射。
-    unsafe fn unmap_user(&self, kernel_va: u64, len: usize) -> Result<(), ()>;
-
     ///启动新线程
     fn spawn_thread(&self, f: fn(usize), arg: usize);
 
@@ -42,6 +31,11 @@ pub trait K3SchedulerOps: Send + Sync {
 
     /// 有新节点入队后调用，唤醒正在等待的 worker。
     fn notify_workers(&self);
+
+    /// 仅通知本次有新任务入队的路径；旧平台默认仍广播。
+    fn notify_ready(&self, _kernel: bool, _direct: bool) {
+        self.notify_workers();
+    }
 
     /// 当前单调时钟（纳秒），用于 DirectInline 节点的超时判定。
     fn now_ns(&self) -> u64;

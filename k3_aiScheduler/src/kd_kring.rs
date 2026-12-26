@@ -175,6 +175,8 @@ pub fn resolve_parsed_graph(pid: u32, graph: &AiParsedGraph) -> Result<TaskLink,
         }
     }
 
+    // Multiple inputs can name the same producer. Dependency counts and
+    // immediate-unlock gains both count distinct predecessor nodes, not ports.
     for edge in &graph.edges {
         let from = edge.from_node as usize;
         let to = edge.to_node as usize;
@@ -183,7 +185,18 @@ pub fn resolve_parsed_graph(pid: u32, graph: &AiParsedGraph) -> Result<TaskLink,
         }
 
         outgoing[from].push(edge.to_node);
-        indegree[to] += 1;
+    }
+    let mut seen_from = vec![usize::MAX; node_count];
+    for (from, edges) in outgoing.iter_mut().enumerate() {
+        edges.retain(|&to| {
+            let i = to as usize;
+            if seen_from[i] == from {
+                return false;
+            }
+            seen_from[i] = from;
+            indegree[i] += 1;
+            true
+        });
     }
 
     let mut ready = VecDeque::new();
@@ -251,6 +264,19 @@ mod tests {
         f(&mut graph).expect("graph build should succeed");
         let blob = graph.freeze().expect("graph freeze should succeed");
         AiGraphParser::parse(blob.as_bytes()).expect("graph parse should succeed")
+    }
+
+    #[test]
+    fn repeated_input_from_one_node_counts_once() {
+        let mut parsed = build_graph(|g| {
+            let a = g.push_kernel_no_depend(AiKernelDesc::default())?;
+            g.push_kernel_depend(a, AiKernelDesc::default())?;
+            Ok(())
+        });
+        parsed.edges.push(parsed.edges[0]);
+        let link = resolve_parsed_graph(7, &parsed).unwrap();
+        assert_eq!(link.indegree, vec![0, 1]);
+        assert_eq!(link.succ[0], vec![1]);
     }
 
     #[test]
