@@ -4,6 +4,16 @@ use k3_aiRuntime::fronted::{
 };
 use std::sync::RwLock;
 
+// Root IDs alternate preferences; D2's final barrier is deliberately neutral.
+pub fn mixed_hint(id: usize) -> AiTargetHint {
+    match id {
+        64 => AiTargetHint::PREFER_CPU,
+        0..64 if id.is_multiple_of(2) => AiTargetHint::PREFER_A100,
+        0..64 => AiTargetHint::PREFER_X100,
+        _ => panic!("invalid mixed D2 node"),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Stage {
     Chain(usize),
@@ -154,7 +164,11 @@ impl Slot {
                     beta: 1.,
                     ..Default::default()
                 },
-                AiTargetHint::PREFER_CPU,
+                if crate::MIXED && d == 2 {
+                    mixed_hint(i)
+                } else {
+                    AiTargetHint::PREFER_CPU
+                },
                 2,
                 1,
                 &[lhs, desc(&bias), desc(&data)],

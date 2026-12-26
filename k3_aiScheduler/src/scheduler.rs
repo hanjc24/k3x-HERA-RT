@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use alloc::{collections::vec_deque::VecDeque, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use k3_aiUabi::error::SchedulerErr;
-use k3_aiUabi::{AiExecPath, AiGraphNode};
+use k3_aiUabi::{AiExecPath, AiGraphNode, AiTargetHint};
 use k3_kernel_backend::k3_run_kernel;
 use log::error;
 use ov_channels::{Message, Sender};
@@ -90,6 +90,7 @@ static WAITING_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 /// 一个已就绪、等待用户态执行线程来取的 DirectInline 节点。
 struct DirectTask {
+    target: AiTargetHint,
     wide: bool,
     pid: u32,
     user_token: u32,
@@ -129,6 +130,9 @@ struct Wave {
     running: usize,
     urgent: usize,
     peak: usize,
+    // Ready nodes only; AUTO and PREFER_CPU are portable.
+    x100: usize,
+    a100: usize,
 }
 
 // Cover gaps between submit bursts. Not tied to a task ID or graph shape.
@@ -181,11 +185,15 @@ impl DirectQueue {
                         running: 0,
                         urgent: 0,
                         peak: 0,
+                        x100: 0,
+                        a100: 0,
                     });
                     self.waves.last_mut().unwrap()
                 }
             };
         wave.ready += 1;
+        wave.x100 += usize::from(task.target == AiTargetHint::PREFER_X100);
+        wave.a100 += usize::from(task.target == AiTargetHint::PREFER_A100);
         wave.peak = wave.peak.max(wave.ready);
         wave.urgent +=
             usize::from(task.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
@@ -200,6 +208,8 @@ impl DirectQueue {
             .find(|w| w.pid == task.pid && w.token == task.user_token && w.depth == task.priority)
             .unwrap();
         w.ready -= 1;
+        w.x100 -= usize::from(task.target == AiTargetHint::PREFER_X100);
+        w.a100 -= usize::from(task.target == AiTargetHint::PREFER_A100);
         w.running += 1;
         w.urgent -= usize::from(task.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
         task
@@ -491,6 +501,9 @@ fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
             direct = true;
             DIRECT_QUEUE.lock().push(
                 DirectTask {
+                    target: job.nodes[node_id as usize]
+                        .as_ref()
+                        .map_or(AiTargetHint::AUTO, |n| n.desc.target_hint),
                     wide: job.wide,
                     pid: job.pid,
                     user_token: job.user_token,
@@ -813,7 +826,7 @@ fn wide_frontier(indegree: &[usize], depth: &[u32], paths: &[AiExecPath]) -> boo
 /// 2: static CP with fair share; 3: P1; 7: P1 ranking and fair share only.
 /// 8: static CP/1; 9: FIFO/8; 10: P1 with a single-claim fast path for wide waves.
 /// 12/13: dynamic frontier on X100/A100 (internal IDs after hardware selection).
-/// 14/15: work-conserving graph FCFS, then X100/generic frontier dispatch.
+/// 14/15/16: graph FCFS on X100/unknown/A100. Hints require portable fallback.
 /// Unknown selectors retain P1. Fixed caps never wait for a full batch.
 /// FIFO refers to dequeue order: all policies share `order_ready`'s static
 /// pre-sort of simultaneously ready nodes, not the original graph ID order.
@@ -830,7 +843,7 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
     // participate. Honor the oldest per-PID task; never index by user token.
     // Only consider runnable graphs. A running-only older graph keeps its
     // sequence but cannot stall other work. Never mix tokens in an S13 batch.
-    let graph = if matches!(policy, 14 | 15) {
+    let graph = if matches!(policy, 14..=16) {
         let Some(oldest) = queue
             .waves
             .iter()
@@ -843,13 +856,58 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
     } else {
         None
     };
-    let eligible = |t: &DirectTask| t.pid == pid && graph.is_none_or(|token| t.user_token == token);
-    let (ready, uniform, contention) = if matches!(policy, 12..=15) {
+    let (mut ready, uniform, contention) = if matches!(policy, 12..=16) {
         queue.frontier(pid, graph)
     } else {
         (0, false, false)
     };
-    let single = matches!(policy, 12 | 14) && contention;
+    // Restrict a batch to one tier: local, portable, then one remote node.
+    // Unknown cores have no preference. Never treat a hint as ISA permission.
+    let local = match policy {
+        14 => AiTargetHint::PREFER_X100,
+        16 => AiTargetHint::PREFER_A100,
+        _ => AiTargetHint::AUTO,
+    };
+    let mut tier = None;
+    let mut steal = false;
+    if local != AiTargetHint::AUTO {
+        let (mut x, mut a) = (0, 0);
+        for w in queue
+            .waves
+            .iter()
+            .filter(|w| w.pid == pid && Some(w.token) == graph)
+        {
+            x += w.x100;
+            a += w.a100;
+        }
+        let matched = if policy == 14 { x } else { a };
+        if matched != 0 {
+            tier = Some(local);
+            ready = matched;
+        } else if x + a != 0 {
+            if ready == x + a {
+                steal = true;
+            } else {
+                tier = Some(AiTargetHint::AUTO);
+                ready -= x + a;
+            }
+        }
+    }
+    let eligible = |t: &DirectTask| {
+        t.pid == pid
+            && graph.is_none_or(|token| t.user_token == token)
+            && tier.is_none_or(|hint| {
+                if hint == AiTargetHint::AUTO {
+                    !matches!(
+                        t.target,
+                        AiTargetHint::PREFER_X100 | AiTargetHint::PREFER_A100
+                    )
+                } else {
+                    t.target == hint
+                }
+            })
+    };
+    let single = steal || (matches!(policy, 12 | 14) && contention);
     if policy == 10 || (uniform && (single || ready == 1)) {
         let Some(i) = queue.iter().position(eligible) else {
             return taken;
@@ -865,14 +923,14 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
             return vec![(task.user_token, task.node_id)];
         }
     }
-    let ready = if matches!(policy, 12..=15) {
+    let ready = if matches!(policy, 12..=16) {
         ready
     } else {
         queue.iter().filter(|t| t.pid == pid).count()
     };
     let consumers = consumers.max(1);
     let cap = match policy {
-        12 | 14 if single => 1,
+        _ if single => 1,
         0 | 8 => 1,
         1 | 9 => 8,
         4 => 2,
@@ -1030,6 +1088,34 @@ mod tests {
         JOBS.lock().push((job.pid, job.user_token, job.clone()));
         dispatch_ready(&job, roots);
         job
+    }
+
+    #[test]
+    fn fcfs_prefers_local_then_portable_then_single_remote() {
+        let _serial = REGISTRY_TEST.lock();
+        for (policy, local, remote) in [(14, 0, 1), (16, 1, 0)] {
+            let job = enqueue_direct(vec![0; 5], vec![vec![]; 5]);
+            {
+                let mut q = DIRECT_QUEUE.lock();
+                for (t, target) in q.tasks.iter_mut().zip([
+                    AiTargetHint::PREFER_X100,
+                    AiTargetHint::PREFER_A100,
+                    AiTargetHint::PREFER_X100,
+                    AiTargetHint::PREFER_A100,
+                    AiTargetHint::PREFER_CPU,
+                ]) {
+                    t.target = target;
+                }
+                q.waves[0].x100 = 2;
+                q.waves[0].a100 = 2;
+            }
+            let take = || take_direct_policy(job.pid, 16, 1, policy);
+            assert_eq!(take(), vec![(7, local), (7, local + 2)]);
+            assert_eq!(take(), vec![(7, 4)]);
+            assert_eq!(take(), vec![(7, remote)]);
+            assert_eq!(take(), vec![(7, remote + 2)]);
+            retire_process(job.pid);
+        }
     }
 
     #[test]

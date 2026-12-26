@@ -30,6 +30,15 @@ unsafe extern "C" {
 
 const SET_POLICY: c_ulong = 0x4B33_00B0;
 const WATCHDOG: Duration = Duration::from_secs(8);
+const MIXED: bool = match option_env!("HB_MIXED") {
+    None => false,
+    Some(v) => match v.as_bytes() {
+        b"0" => false,
+        b"1" => true,
+        _ => panic!("HB_MIXED must be 0 or 1"),
+    },
+};
+const MIXED_CPUS: [usize; 4] = [4, 5, 12, 13];
 
 struct Config {
     cpu: usize,
@@ -54,8 +63,16 @@ impl Config {
             len: parse(option_env!("HB_LEN").unwrap_or("1024")),
             reps: parse(option_env!("HB_REPS").unwrap_or("8")),
             policies: list(option_env!("HB_POLICIES").unwrap_or("0,1,2,3")),
-            cases: list(option_env!("HB_CASES").unwrap_or("1,2,24,3,4,5")),
+            cases: list(option_env!("HB_CASES").unwrap_or(if MIXED {
+                "24"
+            } else {
+                "1,2,24,3,4,5"
+            })),
         };
+        if MIXED {
+            assert_eq!((cfg.cpu, cfg.executors), (4, 4));
+            assert_eq!(cfg.cases, [24], "HB_MIXED needs HB_CASES=24");
+        }
         assert!((1..=8).contains(&cfg.executors));
         assert!(
             cfg.cpu > 0
@@ -104,6 +121,8 @@ struct Stats {
     all: BatchStats,
     steps: AtomicUsize,
     stages: Vec<BatchStats>,
+    // Per pinned worker: prefer-A, prefer-X and unhinted joins.
+    placement: [AtomicUsize; 3],
 }
 
 struct Work {
@@ -118,6 +137,9 @@ impl Work {
         bind(cpu);
         let stats = &self.stats[index];
         let width = rvv::width();
+        if MIXED {
+            assert_eq!(width, if cpu < 8 { 32 } else { 128 });
+        }
         stats.width.store(width, Ordering::Release);
         // Reuse the two fixed arrays in the UABI struct. In particular, no
         // allocation or free is required per batch on the executor CPU.
@@ -152,6 +174,21 @@ impl Work {
                 continue;
             }
             assert!(size <= K3_AI_MAX_TAKE);
+            if MIXED {
+                // Bind checked getcpu before pool startup. Recheck each successful
+                // take so a bad affinity never becomes a plausible hit statistic.
+                rvv::check_cpu(cpu);
+                assert_eq!(rvv::width(), width);
+                for node in &step.taken[..size] {
+                    use k3_aiRuntime::fronted::AiTargetHint;
+                    let bucket = match graph::mixed_hint(node.node_id as usize) {
+                        AiTargetHint::PREFER_A100 => 0,
+                        AiTargetHint::PREFER_X100 => 1,
+                        _ => 2,
+                    };
+                    stats.placement[bucket].fetch_add(1, Ordering::Relaxed);
+                }
+            }
             stats.all.record(size);
             // D4/D5 have W=1 and a strict dependency between stages.
             if !self.stage_by_node.is_empty() {
@@ -200,6 +237,21 @@ impl Work {
             assert_eq!(phases.iter().map(|v| v[2]).max(), Some(max));
         }
         ([nodes, batches, max, steps], phases)
+    }
+
+    fn drain_placement(&self, n: usize) -> Vec<[usize; 3]> {
+        if !MIXED {
+            return Vec::new();
+        }
+        let counts: Vec<[usize; 3]> = self
+            .stats
+            .iter()
+            .map(|s| std::array::from_fn(|i| s.placement[i].swap(0, Ordering::AcqRel)))
+            .collect();
+        for (i, expected) in [32 * n, 32 * n, n].into_iter().enumerate() {
+            assert_eq!(counts.iter().map(|row| row[i]).sum::<usize>(), expected);
+        }
+        counts
     }
 
     fn phase(
@@ -322,7 +374,8 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
         .map(|i| {
             let fd = dev.try_clone().unwrap();
             let work = pool.clone();
-            thread::spawn(move || work.worker(fd, i, c + i))
+            let cpu = if MIXED { MIXED_CPUS[i] } else { c + i };
+            thread::spawn(move || work.worker(fd, i, cpu))
         })
         .collect();
     let started = Instant::now();
@@ -336,9 +389,11 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
     }
     let v = pool.stats[0].width.load(Ordering::Acquire);
     assert!(
-        pool.stats
-            .iter()
-            .all(|s| s.width.load(Ordering::Acquire) == v)
+        MIXED
+            || pool
+                .stats
+                .iter()
+                .all(|s| s.width.load(Ordering::Acquire) == v)
     );
     for &s in &cfg.policies {
         // This private, process-local bench ioctl takes a value, not a pointer.
@@ -346,9 +401,11 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
         assert_eq!(rc, 0, "SET_POLICY s={s}");
         pool.phase(ch, receiver, next, warm);
         let ([warm_nodes, ..], _) = pool.reset_stats(stages, warm);
+        pool.drain_placement(warm);
         assert_eq!(warm_nodes, warm * pool.slots[0].nodes());
         let (mut latency, elapsed) = pool.phase(ch, receiver, next, n);
         let ([nodes, batches, max_taken, steps], phases) = pool.reset_stats(stages, n);
+        let placement = pool.drain_placement(n);
         assert_eq!(nodes, n * pool.slots[0].nodes());
         assert_eq!(steps, batches);
         assert!(batches > 0 && max_taken > 0 && elapsed > 0);
@@ -364,6 +421,15 @@ fn run_case(cfg: &Config, case: usize, ch: &UringChannel, receiver: &Receiver<'_
         let check = crc32(line.as_bytes());
         for _ in 0..3 {
             println!("{line},{check:08x}");
+        }
+        for (i, [a, x, joins]) in placement.into_iter().enumerate() {
+            let cpu = MIXED_CPUS[i];
+            let width = pool.stats[i].width.load(Ordering::Acquire);
+            let line = format!("HM1,{d},{w},{s},{n},{cpu},{width},{a},{x},{joins}");
+            let check = crc32(line.as_bytes());
+            for _ in 0..5 {
+                println!("{line},{check:08x}");
+            }
         }
         for (phase, [nodes, batches, max_taken]) in phases.into_iter().enumerate() {
             let line = format!("HP1,{d},{w},{s},{n},{c},{e},{phase},{nodes},{batches},{max_taken}");
@@ -409,6 +475,32 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mixed_d2_counts() {
+        use super::*;
+        use k3_aiRuntime::fronted::AiTargetHint;
+        assert_eq!(graph::mixed_hint(64), AiTargetHint::PREFER_CPU);
+        assert!(
+            (0..32).all(|i| graph::mixed_hint(2 * i) == AiTargetHint::PREFER_A100
+                && graph::mixed_hint(2 * i + 1) == AiTargetHint::PREFER_X100)
+        );
+        if MIXED {
+            let work = Work {
+                slots: vec![],
+                stats: (0..4).map(|_| Stats::default()).collect(),
+                stage_by_node: vec![],
+                stop: AtomicBool::new(false),
+            };
+            let counts = [[4, 12, 0], [2, 14, 0], [12, 4, 1], [14, 2, 0]];
+            for (worker, row) in work.stats.iter().zip(counts) {
+                for (counter, value) in worker.placement.iter().zip(row) {
+                    counter.store(value, Ordering::Relaxed);
+                }
+            }
+            assert_eq!(work.drain_placement(1), counts);
+            assert_eq!(work.drain_placement(0), [[0; 3]; 4]);
+        }
+    }
     #[test]
     fn phase_totals_and_reset() {
         use super::*;
