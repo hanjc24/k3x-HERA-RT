@@ -3,7 +3,10 @@ name = "k3_aiRuntime"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "k3_ai_runtime"
+
 [dependencies]
 lazy_static = "1.5.0"
 ov-channels = { version = "0.2" }
-k3_aiUabi = { path = "../k3_aiUabi" }
+k3_aiUabi = { package = "k3_aiUabi", path = "../k3_aiUabi" }

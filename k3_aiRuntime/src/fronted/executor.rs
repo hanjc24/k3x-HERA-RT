@@ -210,7 +210,7 @@ where
     start_executors(dev)?;
     let run_node: Arc<dyn Fn(u32, u32) -> bool + Send + Sync> = Arc::new(run_node);
     let mut handles = Vec::with_capacity(threads);
-    for (index, cpu) in (0..threads).map(|i| (i, cpus.get(i).copied())) {
+    for cpu in (0..threads).map(|i| cpus.get(i).copied()) {
         let dev = dev
             .try_clone()
             .map_err(|_| AiRuntimeErr::DeviceOpenFailed)?;

@@ -4,8 +4,6 @@
 
 extern crate alloc;
 
-use core::ptr::read_unaligned;
-
 use k3_aiUabi::error::BackendErr;
 use k3_aiUabi::{
     AiDtype, AiGraphNode, AiTensorDesc, AiTensorFormat, AiTensorLayout, KernelOp, MAX_DIM,
@@ -82,8 +80,12 @@ pub struct BackendCall {
     pub attr_size: u32,
 }
 
-/// 内核入口,tensor地址需要已经映射
 /// backend 算子分发入口，按 `call.op` 路由到对应算子执行器。
+///
+/// # Safety
+/// The caller must validate the descriptor counts and keep each tensor mapped,
+/// aligned and valid for its declared size. Outputs must be exclusively writable
+/// and must not overlap any inputs for the duration of the call.
 pub unsafe extern "C" fn k3_run_kernel(node: &AiGraphNode) -> i32 {
     let desc = &node.desc;
     let mut input_views = [BackendTensorView::default(); MAX_SUBMIT_TENSORS];
@@ -116,7 +118,9 @@ pub unsafe extern "C" fn k3_run_kernel(node: &AiGraphNode) -> i32 {
     );
 
     let result = match desc.op {
-        KernelOp::MAT_MUL => matmul::matmul_caller(&call),
+        // SAFETY: the local views and inline attributes outlive this synchronous
+        // call; tensor mapping and exclusive output access are required above.
+        KernelOp::MAT_MUL => unsafe { matmul::matmul_caller(&call) },
         _ => Err(BackendErr::UnsupportedOp),
     };
 

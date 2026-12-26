@@ -3,13 +3,16 @@ name = "k3_aiScheduler"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "k3_ai_scheduler"
+
 [features]
 bench-quiet = []
 
 [dependencies]
 dma-api = "0.8.1"
 ov-channels = { version = "0.2" }
-k3_aiUabi = { path = "../k3_aiUabi" }
+k3_aiUabi = { package = "k3_aiUabi", path = "../k3_aiUabi" }
 k3_kernel_backend = { path = "../k3_kernel_backend" }
 log = "0.4.32"
 spin = "0.12.0"
