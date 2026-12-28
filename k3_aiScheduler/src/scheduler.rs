@@ -1,6 +1,7 @@
 //! K3 AI 计算图调度器。`run_graph` 注册图，`dispatch_ready` 按执行路径发布节点：
 //! - KernelScheduled：内核 worker 取出节点，在队列锁外调用 `k3_run_kernel`。
 //! - DirectInline：用户执行器按 PID 领取节点并回报，内核只负责调度。
+//!
 //! 两条路径成功后都通过 `complete_task` 推进依赖并派发后继。不同节点并行
 //! 执行时的输入输出不冲突，由用户态 lowering 保证。
 //!
@@ -9,8 +10,7 @@
 //! 状态再锁在飞表；释放后才能推进图。等待、唤醒及算子执行不持队列锁。
 
 use crate::{K3SchedulerOps, kd_kring::TaskLink};
-use alloc::{boxed::Box, sync::Arc};
-use alloc::{collections::vec_deque::VecDeque, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use k3_aiUabi::error::SchedulerErr;
 use k3_aiUabi::{AiExecPath, AiGraphNode, AiTargetHint};
@@ -31,6 +31,12 @@ pub const DIRECT_INLINE_TIMEOUT_NS: u64 = 2_000_000_000;
 
 // Cover gaps between submit bursts. Not tied to a task ID or graph shape.
 const PRESSURE_WAVES: usize = 64;
+const PRESSURE_PIDS: usize = 64;
+
+// StarryOS maps public S13 to these internal selectors before calling take.
+const FCFS_X100: u32 = 14;
+const FCFS_GENERIC: u32 = 15;
+const FCFS_A100: u32 = 16;
 
 // ── 图和任务 ────────────────────────────────────────────────────
 
@@ -74,7 +80,7 @@ struct GraphJob {
     _resources: Box<dyn Send + Sync>,
 }
 
-/// 全局 ready 队列里的一项：某个图的某个节点已就绪。
+/// 已就绪、等待内核 worker 执行的节点。
 struct KernelTask {
     job: Arc<GraphJob>,
     node_id: u32,
@@ -93,7 +99,7 @@ struct DirectTask {
     deadline_ns: u64,
 }
 
-/// 已被用户执行线程取走、但还没回报完成的 DirectInline 节点。
+/// 用户执行器的领取凭据。资源由注册表保活，不再持有图的强引用。
 struct InFlight {
     pid: u32,
     user_token: u32,
@@ -110,11 +116,32 @@ struct KernelScheduler {
     workers_started: AtomicBool,
 }
 
-struct DirectQueue {
-    tasks: Vec<DirectTask>,
+struct DirectScheduler {
+    // 就绪队列和调度索引必须在同一临界区内更新。
+    dispatch: Mutex<DispatchState>,
+    inflight: Mutex<Vec<InFlight>>,
+}
+
+struct DispatchState {
+    ready: Vec<DirectTask>,
+    frontier: FrontierState,
+}
+
+struct FrontierState {
     waves: Vec<Wave>,
-    // Remaining wave starts with recent overlap, scoped to the process.
-    pressure: Vec<(u32, usize)>,
+    pressure: Vec<ProcessPressure>,
+}
+
+struct ProcessPressure {
+    pid: u32,
+    remaining_waves: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FrontierInfo {
+    ready: usize,
+    uniform: bool,
+    contention: bool,
 }
 
 // A sparse histogram of the live DirectInline frontier. Keep it under the
@@ -143,16 +170,7 @@ static JOBS: Mutex<Vec<(u32, u32, Arc<GraphJob>)>> = Mutex::new(Vec::new());
 static SCHED_OPS: Mutex<Option<Arc<dyn K3SchedulerOps>>> = Mutex::new(None);
 
 static KERNEL_SCHEDULER: KernelScheduler = KernelScheduler::new();
-/// 就绪的 DirectInline 节点队列（照提交进程 pid 归属）。
-/// 领取时按当前并行需求、关键路径和解锁收益排序，同分 FIFO。
-static DIRECT_QUEUE: Mutex<DirectQueue> = Mutex::new(DirectQueue {
-    tasks: Vec::new(),
-    waves: Vec::new(),
-    pressure: Vec::new(),
-});
-
-/// 已被用户线程取走、尚未回报完成的 DirectInline 节点。
-static INFLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
+static DIRECT_SCHEDULER: DirectScheduler = DirectScheduler::new();
 
 // ── DAG 拓扑、依赖与完成通知 ────────────────────────────────────────────────────
 
@@ -299,25 +317,7 @@ impl GraphJob {
                 1 => {
                     let last = state.pending_xor[i] as usize;
                     if self.exec_paths[last] == AiExecPath::DIRECT_INLINE {
-                        // Serialize zero -> positive with publication and claim.
-                        // An old completion may race cancellation and token reuse.
-                        let mut q = DIRECT_QUEUE.lock();
-                        if self.unlocks[last].fetch_add(1, Ordering::Relaxed) == 0
-                            && q.iter().any(|t| {
-                                t.node_id as usize == last && core::ptr::eq(t.job.as_ref(), self)
-                            })
-                        {
-                            let w = q
-                                .waves
-                                .iter_mut()
-                                .find(|w| {
-                                    w.pid == self.pid
-                                        && w.token == self.user_token
-                                        && w.depth == self.priority[last]
-                                })
-                                .unwrap();
-                            w.urgent += 1;
-                        }
+                        DIRECT_SCHEDULER.mark_urgent(self, last);
                     } else {
                         self.unlocks[last].fetch_add(1, Ordering::Relaxed);
                     }
@@ -461,22 +461,12 @@ fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
     let mut direct = false;
     for node_id in order_ready(job, ready) {
         let path = job.exec_paths[node_id as usize];
-        let priority = job.priority.get(node_id as usize).copied().unwrap_or(0);
         if path == AiExecPath::DIRECT_INLINE {
             direct = true;
-            DIRECT_QUEUE.lock().push(DirectTask {
-                target: job.nodes[node_id as usize]
-                    .as_ref()
-                    .map_or(AiTargetHint::AUTO, |n| n.desc.target_hint),
-                job: Arc::clone(job),
-                node_id,
-                priority,
-                deadline_ns,
-            });
+            DIRECT_SCHEDULER.enqueue(job, node_id, deadline_ns);
         } else {
             kernel = true;
-
-            KERNEL_SCHEDULER.enqueue(job, node_id, priority);
+            KERNEL_SCHEDULER.enqueue(job, node_id);
         }
     }
     drop(jobs);
@@ -523,11 +513,11 @@ impl KernelScheduler {
         }
     }
 
-    fn enqueue(&self, job: &Arc<GraphJob>, node_id: u32, priority: u32) {
+    fn enqueue(&self, job: &Arc<GraphJob>, node_id: u32) {
         self.ready.lock().push(KernelTask {
             job: job.clone(),
             node_id,
-            priority,
+            priority: job.priority[node_id as usize],
         });
     }
 
@@ -630,8 +620,356 @@ impl KernelScheduler {
 
 // ── DirectInline：队列、领取与回报 ────────────────────────────────────────────────────
 
-impl DirectQueue {
+impl DirectScheduler {
+    const fn new() -> Self {
+        Self {
+            dispatch: Mutex::new(DispatchState {
+                ready: Vec::new(),
+                frontier: FrontierState {
+                    waves: Vec::new(),
+                    pressure: Vec::new(),
+                },
+            }),
+            inflight: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn enqueue(&self, job: &Arc<GraphJob>, node_id: u32, deadline_ns: u64) {
+        let idx = node_id as usize;
+        self.dispatch.lock().push(DirectTask {
+            job: Arc::clone(job),
+            node_id,
+            priority: job.priority[idx],
+            target: job.nodes[idx]
+                .as_ref()
+                .map_or(AiTargetHint::AUTO, |n| n.desc.target_hint),
+            deadline_ns,
+        });
+    }
+
+    fn ready_count(&self, pid: u32) -> usize {
+        self.dispatch
+            .lock()
+            .ready
+            .iter()
+            .filter(|t| t.job.pid == pid)
+            .count()
+    }
+
+    fn has_ready(&self, pid: u32) -> bool {
+        self.dispatch.lock().ready.iter().any(|t| t.job.pid == pid)
+    }
+
+    // Serialize zero -> positive with publication and claim. A late completion
+    // must not update a newer graph with the same PID and token.
+    fn mark_urgent(&self, job: &GraphJob, last: usize) {
+        let mut queue = self.dispatch.lock();
+        if job.unlocks[last].fetch_add(1, Ordering::Relaxed) == 0
+            && queue
+                .ready
+                .iter()
+                .any(|t| t.node_id as usize == last && core::ptr::eq(t.job.as_ref(), job))
+        {
+            queue.frontier.wave_mut(job, job.priority[last]).urgent += 1;
+        }
+    }
+
+    // Caller holds JOBS. Consume only the receipt; DAG advancement is external.
+    fn finish(&self, job: &GraphJob, node_id: u32) -> Result<(), SchedulerErr> {
+        let (pid, user_token) = (job.pid, job.user_token);
+        let mut queue = self.dispatch.lock();
+        let mut inflight = self.inflight.lock();
+        let index = inflight
+            .iter()
+            .position(|t| t.pid == pid && t.user_token == user_token && t.node_id == node_id)
+            .ok_or(SchedulerErr::InvalidGraph)?;
+        inflight.swap_remove(index);
+        queue
+            .frontier
+            .finish(pid, user_token, job.priority[node_id as usize]);
+        drop(inflight);
+        drop(queue);
+        Ok(())
+    }
+
+    fn cancel_job(&self, job: &GraphJob) {
+        let (pid, user_token) = (job.pid, job.user_token);
+        {
+            let mut q = self.dispatch.lock();
+            q.ready
+                .retain(|t| !(t.job.pid == pid && t.job.user_token == user_token));
+            q.frontier
+                .waves
+                .retain(|w| !(w.pid == pid && w.token == user_token));
+        }
+        self.inflight
+            .lock()
+            .retain(|t| !(t.pid == pid && t.user_token == user_token));
+    }
+
+    fn retire_process(&self, pid: u32) {
+        self.dispatch
+            .lock()
+            .frontier
+            .pressure
+            .retain(|p| p.pid != pid);
+    }
+
+    fn expired_jobs(&self, now_ns: u64) -> Vec<(u32, u32)> {
+        let mut expired: Vec<(u32, u32)> = {
+            let queue = self.dispatch.lock();
+            queue
+                .ready
+                .iter()
+                .filter(|t| t.deadline_ns != 0 && t.deadline_ns <= now_ns)
+                .map(|t| (t.job.pid, t.job.user_token))
+                .collect()
+        };
+        {
+            let inflight = self.inflight.lock();
+            expired.extend(
+                inflight
+                    .iter()
+                    .filter(|t| t.deadline_ns != 0 && t.deadline_ns <= now_ns)
+                    .map(|t| (t.pid, t.user_token)),
+            );
+        }
+        expired.sort_unstable();
+        expired.dedup();
+        expired
+    }
+
+    /// S13 先选图和核偏好层，再按竞争状态决定批量，最后登记在飞节点。
+    fn take(&self, pid: u32, max: usize, consumers: usize, policy: u32) -> Vec<(u32, u32)> {
+        let mut taken = Vec::new();
+        if max == 0 {
+            return taken;
+        }
+
+        let mut tasks = Vec::new();
+        // Keep the queue locked across transfer so cancellation cannot miss a node.
+        let mut queue = self.dispatch.lock();
+        // Avoid scanning/removing a whole batch before any other executor can
+        // participate. Honor the oldest per-PID task; never index by user token.
+        // Only consider runnable graphs. A running-only older graph keeps its
+        // sequence but cannot stall other work. Never mix tokens in an S13 batch.
+        let graph = if matches!(policy, FCFS_X100 | FCFS_GENERIC | FCFS_A100) {
+            let Some(token) = queue.frontier.oldest_ready(pid) else {
+                return taken;
+            };
+            Some(token)
+        } else {
+            None
+        };
+        let FrontierInfo {
+            mut ready,
+            uniform,
+            contention,
+        } = if matches!(policy, 12..=16) {
+            queue.frontier.query(pid, graph)
+        } else {
+            FrontierInfo::default()
+        };
+        // Restrict a batch to one tier: local, portable, then one remote node.
+        // Unknown cores have no preference. Never treat a hint as ISA permission.
+        let local = match policy {
+            FCFS_X100 => AiTargetHint::PREFER_X100,
+            FCFS_A100 => AiTargetHint::PREFER_A100,
+            _ => AiTargetHint::AUTO,
+        };
+        let mut tier = None;
+        let mut steal = false;
+        if local != AiTargetHint::AUTO {
+            let (x, a) = queue.frontier.preferred_counts(pid, graph);
+            let matched = if policy == FCFS_X100 { x } else { a };
+            if matched != 0 {
+                tier = Some(local);
+                ready = matched;
+            } else if x + a != 0 {
+                if ready == x + a {
+                    steal = true;
+                } else {
+                    tier = Some(AiTargetHint::AUTO);
+                    ready -= x + a;
+                }
+            }
+        }
+        let eligible = |t: &DirectTask| {
+            t.job.pid == pid
+                && graph.is_none_or(|token| t.job.user_token == token)
+                && tier.is_none_or(|hint| {
+                    if hint == AiTargetHint::AUTO {
+                        !matches!(
+                            t.target,
+                            AiTargetHint::PREFER_X100 | AiTargetHint::PREFER_A100
+                        )
+                    } else {
+                        t.target == hint
+                    }
+                })
+        };
+        let single = steal || (matches!(policy, 12 | FCFS_X100) && contention);
+        if policy == 10 || (uniform && (single || ready == 1)) {
+            let Some(i) = queue.ready.iter().position(eligible) else {
+                return taken;
+            };
+            if uniform || queue.ready[i].job.wide {
+                let task = queue.remove(i);
+                self.inflight.lock().push(task.receipt());
+                return vec![(task.job.user_token, task.node_id)];
+            }
+        }
+        let ready = if matches!(policy, 12..=16) {
+            ready
+        } else {
+            queue.ready.iter().filter(|t| t.job.pid == pid).count()
+        };
+        let consumers = consumers.max(1);
+        let cap = match policy {
+            _ if single => 1,
+            0 | 8 => 1,
+            1 | 9 => 8,
+            4 => 2,
+            5 => 4,
+            6 => 16,
+            _ => (ready / consumers).max(1),
+        };
+        let limit = max.min(cap).min(ready);
+        let dynamic = !matches!(policy, 0..=2 | 4..=6 | 8 | 9);
+        let cut_batch = dynamic && policy != 7;
+        let scarce = ready < consumers;
+        let mut batch_depth = None;
+        while tasks.len() < limit {
+            if uniform {
+                if let Some(i) = queue.ready.iter().position(eligible) {
+                    tasks.push(queue.remove(i));
+                } else {
+                    break;
+                }
+                continue;
+            }
+            let best = queue
+                .ready
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| eligible(t))
+                .map(|(i, t)| {
+                    let (score, gain) = if dynamic {
+                        let gain = t.job.unlocks[t.node_id as usize].load(Ordering::Relaxed);
+                        (rank(t.priority, gain, scarce), gain)
+                    } else {
+                        let depth = if matches!(policy, 0 | 9) {
+                            0
+                        } else {
+                            t.priority
+                        };
+                        ((depth as usize, 0), 0)
+                    };
+                    (score, core::cmp::Reverse(i), gain)
+                })
+                .max();
+            let Some((_, core::cmp::Reverse(pos), gain)) = best else {
+                break;
+            };
+            let depth = queue.ready[pos].priority;
+            // The runtime reports only after the whole batch. Never bury an
+            // immediate unlock behind other work or mix shorter paths into it.
+            if cut_batch && batch_depth.is_some_and(|d| d != depth || gain != 0) {
+                break;
+            }
+            batch_depth = Some(depth);
+            tasks.push(queue.remove(pos));
+            if cut_batch && gain != 0 {
+                break;
+            }
+        }
+
+        if tasks.is_empty() {
+            return taken;
+        }
+
+        let mut inflight = self.inflight.lock();
+        for task in tasks {
+            taken.push((task.job.user_token, task.node_id));
+            inflight.push(task.receipt());
+        }
+        taken
+    }
+}
+
+impl DirectTask {
+    fn receipt(&self) -> InFlight {
+        InFlight {
+            pid: self.job.pid,
+            user_token: self.job.user_token,
+            node_id: self.node_id,
+            deadline_ns: self.deadline_ns,
+        }
+    }
+}
+
+impl DispatchState {
     fn push(&mut self, task: DirectTask) {
+        self.frontier.on_ready(&task);
+        self.ready.push(task);
+    }
+
+    fn remove(&mut self, i: usize) -> DirectTask {
+        let task = self.ready.remove(i);
+        self.frontier.on_take(&task);
+        task
+    }
+}
+
+// ── DirectInline 调度索引：活跃层和进程竞争历史 ─────────────────────────
+
+impl FrontierState {
+    fn wave_mut(&mut self, job: &GraphJob, depth: u32) -> &mut Wave {
+        self.waves
+            .iter_mut()
+            .find(|w| w.pid == job.pid && w.token == job.user_token && w.depth == depth)
+            .expect("ready node must have a live wave")
+    }
+
+    fn observe_pressure(&mut self, pid: u32, overlap: bool) {
+        if let Some(i) = self.pressure.iter().position(|p| p.pid == pid) {
+            if overlap {
+                self.pressure[i].remaining_waves = PRESSURE_WAVES;
+            } else {
+                self.pressure[i].remaining_waves -= 1;
+                if self.pressure[i].remaining_waves == 0 {
+                    self.pressure.swap_remove(i);
+                }
+            }
+        } else if overlap {
+            // Advisory only: bound history even if a PID vanishes
+            // through timeout rather than explicit retirement.
+            if self.pressure.len() == PRESSURE_PIDS {
+                self.pressure.remove(0);
+            }
+            self.pressure.push(ProcessPressure {
+                pid,
+                remaining_waves: PRESSURE_WAVES,
+            });
+        }
+    }
+
+    fn oldest_ready(&self, pid: u32) -> Option<u32> {
+        self.waves
+            .iter()
+            .filter(|w| w.pid == pid && w.ready != 0)
+            .min_by_key(|w| w.submit_seq)
+            .map(|w| w.token)
+    }
+
+    fn preferred_counts(&self, pid: u32, graph: Option<u32>) -> (usize, usize) {
+        self.waves
+            .iter()
+            .filter(|w| w.pid == pid && Some(w.token) == graph)
+            .fold((0, 0), |(x, a), w| (x + w.x100, a + w.a100))
+    }
+
+    fn on_ready(&mut self, task: &DirectTask) {
         let wave = match self.waves.iter_mut().find(|w| {
             w.pid == task.job.pid && w.token == task.job.user_token && w.depth == task.priority
         }) {
@@ -643,23 +981,7 @@ impl DirectQueue {
                     .waves
                     .iter()
                     .any(|w| w.pid == task.job.pid && w.token != task.job.user_token);
-                if let Some(i) = self.pressure.iter().position(|p| p.0 == task.job.pid) {
-                    if overlap {
-                        self.pressure[i].1 = PRESSURE_WAVES;
-                    } else {
-                        self.pressure[i].1 -= 1;
-                        if self.pressure[i].1 == 0 {
-                            self.pressure.swap_remove(i);
-                        }
-                    }
-                } else if overlap {
-                    // Advisory only: bound history even if a PID vanishes
-                    // through timeout rather than explicit retirement.
-                    if self.pressure.len() == 64 {
-                        self.pressure.remove(0);
-                    }
-                    self.pressure.push((task.job.pid, PRESSURE_WAVES));
-                }
+                self.observe_pressure(task.job.pid, overlap);
                 self.waves.push(Wave {
                     submit_seq: task.job.submit_seq,
                     pid: task.job.pid,
@@ -681,25 +1003,16 @@ impl DirectQueue {
         wave.peak = wave.peak.max(wave.ready);
         wave.urgent +=
             usize::from(task.job.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
-        self.tasks.push(task);
     }
 
-    fn remove(&mut self, i: usize) -> DirectTask {
-        let task = self.tasks.remove(i);
-        let w = self
-            .waves
-            .iter_mut()
-            .find(|w| {
-                w.pid == task.job.pid && w.token == task.job.user_token && w.depth == task.priority
-            })
-            .unwrap();
+    fn on_take(&mut self, task: &DirectTask) {
+        let w = self.wave_mut(&task.job, task.priority);
         w.ready -= 1;
         w.x100 -= usize::from(task.target == AiTargetHint::PREFER_X100);
         w.a100 -= usize::from(task.target == AiTargetHint::PREFER_A100);
         w.running += 1;
         w.urgent -=
             usize::from(task.job.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
-        task
     }
 
     fn finish(&mut self, pid: u32, token: u32, depth: u32) {
@@ -718,13 +1031,13 @@ impl DirectQueue {
     // Fast FIFO is equivalent to the P1 ranking only for tied, zero-gain
     // candidates across *all* graphs of this PID. Separate the cost of
     // ranking from the grain decision: a single graph can still batch.
-    fn frontier(&self, pid: u32, graph: Option<u32>) -> (usize, bool, bool) {
+    fn query(&self, pid: u32, graph: Option<u32>) -> FrontierInfo {
         let mut ready = 0;
         let mut depth = 0;
         let mut running_depth = 0;
         let mut uniform = true;
         let mut wide = false;
-        let competing = self.pressure.iter().any(|p| p.0 == pid);
+        let competing = self.pressure.iter().any(|p| p.pid == pid);
         for w in self
             .waves
             .iter()
@@ -741,20 +1054,15 @@ impl DirectQueue {
             ready += w.ready;
             wide |= w.peak >= k3_aiUabi::K3_AI_MAX_TAKE;
         }
-        (
+        FrontierInfo {
             ready,
-            uniform && (wide || graph.is_some()) && running_depth <= depth,
-            competing && wide,
-        )
+            uniform: uniform && (wide || graph.is_some()) && running_depth <= depth,
+            contention: competing && wide,
+        }
     }
 }
 
-impl core::ops::Deref for DirectQueue {
-    type Target = [DirectTask];
-    fn deref(&self) -> &Self::Target {
-        &self.tasks
-    }
-}
+// ── DirectInline 对外接口 ───────────────────────────────────────────
 
 /// Compatibility entry for a single requesting executor.
 pub fn take_direct_ready_batch(pid: u32, max: usize) -> Vec<(u32, u32)> {
@@ -776,186 +1084,12 @@ pub fn take_direct_for_consumers(pid: u32, max: usize, consumers: usize) -> Vec<
 /// FIFO refers to dequeue order: all policies share `order_ready`'s static
 /// pre-sort of simultaneously ready nodes, not the original graph ID order.
 pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -> Vec<(u32, u32)> {
-    let mut taken = Vec::new();
-    if max == 0 {
-        return taken;
-    }
-
-    let mut tasks = Vec::new();
-    // Keep the queue locked across transfer so cancellation cannot miss a node.
-    let mut queue = DIRECT_QUEUE.lock();
-    // Avoid scanning/removing a whole batch before any other executor can
-    // participate. Honor the oldest per-PID task; never index by user token.
-    // Only consider runnable graphs. A running-only older graph keeps its
-    // sequence but cannot stall other work. Never mix tokens in an S13 batch.
-    let graph = if matches!(policy, 14..=16) {
-        let Some(oldest) = queue
-            .waves
-            .iter()
-            .filter(|w| w.pid == pid && w.ready != 0)
-            .min_by_key(|w| w.submit_seq)
-        else {
-            return taken;
-        };
-        Some(oldest.token)
-    } else {
-        None
-    };
-    let (mut ready, uniform, contention) = if matches!(policy, 12..=16) {
-        queue.frontier(pid, graph)
-    } else {
-        (0, false, false)
-    };
-    // Restrict a batch to one tier: local, portable, then one remote node.
-    // Unknown cores have no preference. Never treat a hint as ISA permission.
-    let local = match policy {
-        14 => AiTargetHint::PREFER_X100,
-        16 => AiTargetHint::PREFER_A100,
-        _ => AiTargetHint::AUTO,
-    };
-    let mut tier = None;
-    let mut steal = false;
-    if local != AiTargetHint::AUTO {
-        let (mut x, mut a) = (0, 0);
-        for w in queue
-            .waves
-            .iter()
-            .filter(|w| w.pid == pid && Some(w.token) == graph)
-        {
-            x += w.x100;
-            a += w.a100;
-        }
-        let matched = if policy == 14 { x } else { a };
-        if matched != 0 {
-            tier = Some(local);
-            ready = matched;
-        } else if x + a != 0 {
-            if ready == x + a {
-                steal = true;
-            } else {
-                tier = Some(AiTargetHint::AUTO);
-                ready -= x + a;
-            }
-        }
-    }
-    let eligible = |t: &DirectTask| {
-        t.job.pid == pid
-            && graph.is_none_or(|token| t.job.user_token == token)
-            && tier.is_none_or(|hint| {
-                if hint == AiTargetHint::AUTO {
-                    !matches!(
-                        t.target,
-                        AiTargetHint::PREFER_X100 | AiTargetHint::PREFER_A100
-                    )
-                } else {
-                    t.target == hint
-                }
-            })
-    };
-    let single = steal || (matches!(policy, 12 | 14) && contention);
-    if policy == 10 || (uniform && (single || ready == 1)) {
-        let Some(i) = queue.iter().position(eligible) else {
-            return taken;
-        };
-        if uniform || queue[i].job.wide {
-            let task = queue.remove(i);
-            INFLIGHT.lock().push(InFlight {
-                pid,
-                user_token: task.job.user_token,
-                node_id: task.node_id,
-                deadline_ns: task.deadline_ns,
-            });
-            return vec![(task.job.user_token, task.node_id)];
-        }
-    }
-    let ready = if matches!(policy, 12..=16) {
-        ready
-    } else {
-        queue.iter().filter(|t| t.job.pid == pid).count()
-    };
-    let consumers = consumers.max(1);
-    let cap = match policy {
-        _ if single => 1,
-        0 | 8 => 1,
-        1 | 9 => 8,
-        4 => 2,
-        5 => 4,
-        6 => 16,
-        _ => (ready / consumers).max(1),
-    };
-    let limit = max.min(cap).min(ready);
-    let dynamic = !matches!(policy, 0..=2 | 4..=6 | 8 | 9);
-    let cut_batch = dynamic && policy != 7;
-    let scarce = ready < consumers;
-    let mut batch_depth = None;
-    while tasks.len() < limit {
-        if uniform {
-            if let Some(i) = queue.iter().position(eligible) {
-                tasks.push(queue.remove(i));
-            } else {
-                break;
-            }
-            continue;
-        }
-        let best = queue
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| eligible(t))
-            .map(|(i, t)| {
-                let (score, gain) = if dynamic {
-                    let gain = t.job.unlocks[t.node_id as usize].load(Ordering::Relaxed);
-                    (rank(t.priority, gain, scarce), gain)
-                } else {
-                    let depth = if matches!(policy, 0 | 9) {
-                        0
-                    } else {
-                        t.priority
-                    };
-                    ((depth as usize, 0), 0)
-                };
-                (score, core::cmp::Reverse(i), gain)
-            })
-            .max();
-        let Some((_, core::cmp::Reverse(pos), gain)) = best else {
-            break;
-        };
-        let depth = queue[pos].priority;
-        // The runtime reports only after the whole batch. Never bury an
-        // immediate unlock behind other work or mix shorter paths into it.
-        if cut_batch && batch_depth.is_some_and(|d| d != depth || gain != 0) {
-            break;
-        }
-        batch_depth = Some(depth);
-        tasks.push(queue.remove(pos));
-        if cut_batch && gain != 0 {
-            break;
-        }
-    }
-
-    if tasks.is_empty() {
-        return taken;
-    }
-
-    let mut inflight = INFLIGHT.lock();
-    for task in tasks {
-        taken.push((task.job.user_token, task.node_id));
-        inflight.push(InFlight {
-            pid: task.job.pid,
-            user_token: task.job.user_token,
-            node_id: task.node_id,
-            deadline_ns: task.deadline_ns,
-        });
-    }
-    taken
+    DIRECT_SCHEDULER.take(pid, max, consumers, policy)
 }
 
 /// 当前 pid 就绪的 DirectInline 节点数（供自适应批量/预测使用）。
 pub fn direct_ready_count(pid: u32) -> usize {
-    DIRECT_QUEUE
-        .lock()
-        .iter()
-        .filter(|t| t.job.pid == pid)
-        .count()
+    DIRECT_SCHEDULER.ready_count(pid)
 }
 
 /// 用户执行线程取一个就绪的 DirectInline 节点（按 pid 归属）。
@@ -967,7 +1101,7 @@ pub fn take_direct_ready(pid: u32) -> Option<(u32, u32)> {
 
 /// 当前 pid 是否有就绪的 DirectInline 节点（供阻塞等待的条件使用）。
 pub fn has_direct_ready(pid: u32) -> bool {
-    DIRECT_QUEUE.lock().iter().any(|t| t.job.pid == pid)
+    DIRECT_SCHEDULER.has_ready(pid)
 }
 
 /// 用户执行线程回报一个 DirectInline 节点完成（`success=false` 表示失败）。
@@ -983,16 +1117,7 @@ pub fn complete_direct_node(
         .find(|(p, t, _)| *p == pid && *t == user_token)
         .map(|(_, _, job)| job.clone())
         .ok_or(SchedulerErr::InvalidGraph)?;
-    let mut queue = DIRECT_QUEUE.lock();
-    let mut inflight = INFLIGHT.lock();
-    let index = inflight
-        .iter()
-        .position(|t| t.pid == pid && t.user_token == user_token && t.node_id == node_id)
-        .ok_or(SchedulerErr::InvalidGraph)?;
-    inflight.swap_remove(index);
-    queue.finish(pid, user_token, job.priority[node_id as usize]);
-    drop(inflight);
-    drop(queue);
+    DIRECT_SCHEDULER.finish(&job, node_id)?;
     drop(jobs);
 
     if job
@@ -1022,7 +1147,6 @@ pub fn complete_direct_node(
 
 /// 让一张图按失败结束，并清理它残留的 DirectInline 任务 / in-flight 记录。
 fn fail_job(job: &Arc<GraphJob>) {
-    let (pid, user_token) = (job.pid, job.user_token);
     // A snapshot may outlive its token. Keep the registry stable until old
     // queue entries are removed, before publishing the failure to the caller.
     let mut jobs = JOBS.lock();
@@ -1035,15 +1159,7 @@ fn fail_job(job: &Arc<GraphJob>) {
     jobs.swap_remove(index);
 
     KERNEL_SCHEDULER.cancel_job(job);
-    {
-        let mut q = DIRECT_QUEUE.lock();
-        q.tasks
-            .retain(|t| !(t.job.pid == pid && t.job.user_token == user_token));
-        q.waves.retain(|w| !(w.pid == pid && w.token == user_token));
-    }
-    INFLIGHT
-        .lock()
-        .retain(|t| !(t.pid == pid && t.user_token == user_token));
+    DIRECT_SCHEDULER.cancel_job(job);
     drop(jobs);
     job.fail();
 }
@@ -1059,7 +1175,7 @@ pub fn retire_process(pid: u32) {
     for job in jobs {
         fail_job(&job);
     }
-    DIRECT_QUEUE.lock().pressure.retain(|p| p.0 != pid);
+    DIRECT_SCHEDULER.retire_process(pid);
 }
 
 /// 回收超时 / 进程已退出的图。由内核周期调用（约 50ms 一次）。
@@ -1076,25 +1192,7 @@ pub fn reap(now_ns: u64, pid_alive: &dyn Fn(u32) -> bool) {
     }
 
     // 2) 排队中 / 执行中超时的 DirectInline 节点
-    let mut expired: Vec<(u32, u32)> = {
-        let queue = DIRECT_QUEUE.lock();
-        queue
-            .iter()
-            .filter(|t| t.deadline_ns != 0 && t.deadline_ns <= now_ns)
-            .map(|t| (t.job.pid, t.job.user_token))
-            .collect()
-    };
-    {
-        let inflight = INFLIGHT.lock();
-        expired.extend(
-            inflight
-                .iter()
-                .filter(|t| t.deadline_ns != 0 && t.deadline_ns <= now_ns)
-                .map(|t| (t.pid, t.user_token)),
-        );
-    }
-    expired.sort_unstable();
-    expired.dedup();
+    let expired = DIRECT_SCHEDULER.expired_jobs(now_ns);
     for (pid, token, job) in snapshot {
         if expired.binary_search(&(pid, token)).is_ok() {
             fail_job(&job);
@@ -1128,8 +1226,8 @@ mod tests {
         for (policy, local, remote) in [(14, 0, 1), (16, 1, 0)] {
             let job = enqueue_direct(vec![0; 5], vec![vec![]; 5]);
             {
-                let mut q = DIRECT_QUEUE.lock();
-                for (t, target) in q.tasks.iter_mut().zip([
+                let mut q = DIRECT_SCHEDULER.dispatch.lock();
+                for (t, target) in q.ready.iter_mut().zip([
                     AiTargetHint::PREFER_X100,
                     AiTargetHint::PREFER_A100,
                     AiTargetHint::PREFER_X100,
@@ -1138,8 +1236,8 @@ mod tests {
                 ]) {
                     t.target = target;
                 }
-                q.waves[0].x100 = 2;
-                q.waves[0].a100 = 2;
+                q.frontier.waves[0].x100 = 2;
+                q.frontier.waves[0].a100 = 2;
             }
             let take = || take_direct_policy(job.pid, 16, 1, policy);
             assert_eq!(take(), vec![(7, local), (7, local + 2)]);
@@ -1165,8 +1263,7 @@ mod tests {
             let take = |n| take_direct_policy(old.pid, n, 1, policy);
             assert_eq!(take(16), vec![(7, 0)]);
             assert_eq!(take(2), vec![(2, 0), (2, 1)]);
-            DIRECT_QUEUE.lock().finish(old.pid, 7, 2);
-            INFLIGHT.lock().retain(|t| t.user_token != 7);
+            DIRECT_SCHEDULER.finish(&old, 0).unwrap();
             dispatch_ready(&old, old.complete_node(0));
             // Old sink queued *after* younger leaves; no batch mixing.
             assert_eq!(take(16), vec![(7, 1)]);
@@ -1188,23 +1285,34 @@ mod tests {
         deg[17] = 16;
         let job = enqueue_direct(deg, succ);
         assert_eq!(
-            DIRECT_QUEUE.lock().frontier(job.pid, None),
-            (1, false, false)
+            DIRECT_SCHEDULER
+                .dispatch
+                .lock()
+                .frontier
+                .query(job.pid, None),
+            FrontierInfo {
+                ready: 1,
+                uniform: false,
+                contention: false
+            }
         );
         assert_eq!(take_direct_policy(job.pid, 16, 1, 12), vec![(7, 0)]);
         let finish = |id| {
-            DIRECT_QUEUE
-                .lock()
-                .finish(job.pid, 7, job.priority[id as usize]);
-            INFLIGHT
-                .lock()
-                .retain(|t| t.pid != job.pid || t.node_id != id);
+            DIRECT_SCHEDULER.finish(&job, id).unwrap();
             dispatch_ready(&job, job.complete_node(id));
         };
         finish(0);
         assert_eq!(
-            DIRECT_QUEUE.lock().frontier(job.pid, None),
-            (16, true, false)
+            DIRECT_SCHEDULER
+                .dispatch
+                .lock()
+                .frontier
+                .query(job.pid, None),
+            FrontierInfo {
+                ready: 16,
+                uniform: true,
+                contention: false
+            }
         );
         assert_eq!(take_direct_policy(job.pid, 1, 1, 12), vec![(7, 1)]);
         finish(1);
@@ -1217,17 +1325,33 @@ mod tests {
             finish(id);
         }
         assert_eq!(
-            DIRECT_QUEUE.lock().frontier(job.pid, None),
-            (1, false, false)
+            DIRECT_SCHEDULER
+                .dispatch
+                .lock()
+                .frontier
+                .query(job.pid, None),
+            FrontierInfo {
+                ready: 1,
+                uniform: false,
+                contention: false
+            }
         ); // last pred urgent
         assert_eq!(take_direct_policy(job.pid, 16, 1, 12), vec![(7, 16)]);
         finish(16);
         assert_eq!(
-            DIRECT_QUEUE.lock().frontier(job.pid, None),
-            (1, false, false)
+            DIRECT_SCHEDULER
+                .dispatch
+                .lock()
+                .frontier
+                .query(job.pid, None),
+            FrontierInfo {
+                ready: 1,
+                uniform: false,
+                contention: false
+            }
         );
         retire_process(job.pid);
-        assert!(DIRECT_QUEUE.lock().waves.is_empty());
+        assert!(DIRECT_SCHEDULER.dispatch.lock().frontier.waves.is_empty());
     }
 
     #[test]
@@ -1243,14 +1367,30 @@ mod tests {
         assert!(take_direct_policy(999, 16, 1, 12).is_empty());
         assert_eq!(take_direct_policy(wave.pid, 16, 1, 12), vec![(8, 0)]);
         assert_eq!(
-            DIRECT_QUEUE.lock().frontier(wave.pid, None),
-            (32, false, true)
+            DIRECT_SCHEDULER
+                .dispatch
+                .lock()
+                .frontier
+                .query(wave.pid, None),
+            FrontierInfo {
+                ready: 32,
+                uniform: false,
+                contention: true
+            }
         );
         assert_eq!(take_direct_policy(wave.pid, 16, 1, 12), vec![(7, 0)]);
         fail_job(&chain);
         assert_eq!(
-            DIRECT_QUEUE.lock().frontier(wave.pid, None),
-            (31, true, true)
+            DIRECT_SCHEDULER
+                .dispatch
+                .lock()
+                .frontier
+                .query(wave.pid, None),
+            FrontierInfo {
+                ready: 31,
+                uniform: true,
+                contention: true
+            }
         );
         assert_eq!(take_direct_policy(wave.pid, 16, 1, 12).len(), 1);
         fail_job(&wave);
@@ -1261,7 +1401,7 @@ mod tests {
             fail_job(&next);
         }
         retire_process(wave.pid);
-        assert!(DIRECT_QUEUE.lock().waves.is_empty());
+        assert!(DIRECT_SCHEDULER.dispatch.lock().frontier.waves.is_empty());
     }
 
     #[test]
@@ -1296,14 +1436,21 @@ mod tests {
         assert_eq!(take_direct_policy(job.pid, 16, 1, 10), vec![(7, 0)]);
         assert_eq!(direct_ready_count(job.pid), 15);
         assert!(
-            INFLIGHT
+            DIRECT_SCHEDULER
+                .inflight
                 .lock()
                 .iter()
                 .any(|t| t.pid == job.pid && t.node_id == 0)
         );
         retire_process(job.pid);
         assert!(!has_direct_ready(job.pid));
-        assert!(!INFLIGHT.lock().iter().any(|t| t.pid == job.pid));
+        assert!(
+            !DIRECT_SCHEDULER
+                .inflight
+                .lock()
+                .iter()
+                .any(|t| t.pid == job.pid)
+        );
     }
 
     #[test]
@@ -1452,6 +1599,40 @@ mod tests {
     }
 
     #[test]
+    fn expired_receipts_and_ready_nodes_share_one_cleanup() {
+        let _serial = REGISTRY_TEST.lock();
+        let mut job = job_with(vec![0; 2], vec![vec![]; 2]);
+        Arc::get_mut(&mut job)
+            .unwrap()
+            .exec_paths
+            .fill(AiExecPath::DIRECT_INLINE);
+        JOBS.lock().push((job.pid, job.user_token, job.clone()));
+        DIRECT_SCHEDULER.enqueue(&job, 0, 10);
+        DIRECT_SCHEDULER.enqueue(&job, 1, 20);
+        assert_eq!(take_direct_ready(job.pid), Some((7, 0)));
+        assert!(DIRECT_SCHEDULER.expired_jobs(9).is_empty());
+        assert_eq!(DIRECT_SCHEDULER.expired_jobs(20), vec![(job.pid, 7)]);
+        reap(10, &|_| true);
+        assert!(job.is_notified());
+        assert!(!has_direct_ready(job.pid));
+        assert!(DIRECT_SCHEDULER.expired_jobs(20).is_empty());
+        assert!(DIRECT_SCHEDULER.dispatch.lock().frontier.waves.is_empty());
+        assert_eq!(Arc::strong_count(&job), 1);
+    }
+
+    #[test]
+    fn stale_unlock_does_not_mark_reused_token_urgent() {
+        let _serial = REGISTRY_TEST.lock();
+        let old = enqueue_direct(vec![0, 0, 2], vec![vec![2], vec![2], vec![]]);
+        fail_job(&old);
+        let new = enqueue_direct(vec![0, 0, 2], vec![vec![2], vec![2], vec![]]);
+        old.complete_node(0);
+        assert_eq!(new.unlocks[1].load(Ordering::Relaxed), 0);
+        assert_eq!(DIRECT_SCHEDULER.dispatch.lock().frontier.waves[0].urgent, 0);
+        retire_process(new.pid);
+    }
+
+    #[test]
     fn direct_queue_owns_job_but_inflight_is_only_a_receipt() {
         let _serial = REGISTRY_TEST.lock();
         let job = enqueue_direct(vec![0, 0], vec![vec![], vec![]]);
@@ -1490,7 +1671,13 @@ mod tests {
                 .iter()
                 .any(|t| Arc::ptr_eq(&t.job, &job))
         );
-        assert!(!INFLIGHT.lock().iter().any(|t| t.pid == job.pid));
+        assert!(
+            !DIRECT_SCHEDULER
+                .inflight
+                .lock()
+                .iter()
+                .any(|t| t.pid == job.pid)
+        );
         assert_eq!(Arc::strong_count(&owner), 2);
         drop(job);
         assert_eq!(Arc::strong_count(&owner), 1);
