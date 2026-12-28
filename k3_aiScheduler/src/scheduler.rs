@@ -123,12 +123,11 @@ struct DirectScheduler {
 }
 
 struct DispatchState {
+    /// 已满足依赖、等待用户执行器领取的节点。
     ready: Vec<DirectTask>,
-    frontier: FrontierState,
-}
-
-struct FrontierState {
-    waves: Vec<Wave>,
+    /// 按 (pid, token, depth) 统计就绪和运行中的节点。
+    waves: Vec<WaveStats>,
+    /// 按进程记录近期多图竞争，随新活跃层的创建衰减。
     pressure: Vec<ProcessPressure>,
 }
 
@@ -147,7 +146,7 @@ struct FrontierInfo {
 // A sparse histogram of the live DirectInline frontier. Keep it under the
 // queue lock, not GraphState: selection must never lock a graph. A running
 // longer chain is still critical even while its next node is not ready.
-struct Wave {
+struct WaveStats {
     submit_seq: usize,
     pid: u32,
     token: u32,
@@ -625,10 +624,8 @@ impl DirectScheduler {
         Self {
             dispatch: Mutex::new(DispatchState {
                 ready: Vec::new(),
-                frontier: FrontierState {
-                    waves: Vec::new(),
-                    pressure: Vec::new(),
-                },
+                waves: Vec::new(),
+                pressure: Vec::new(),
             }),
             inflight: Mutex::new(Vec::new()),
         }
@@ -670,7 +667,7 @@ impl DirectScheduler {
                 .iter()
                 .any(|t| t.node_id as usize == last && core::ptr::eq(t.job.as_ref(), job))
         {
-            queue.frontier.wave_mut(job, job.priority[last]).urgent += 1;
+            queue.wave_mut(job, job.priority[last]).urgent += 1;
         }
     }
 
@@ -684,9 +681,7 @@ impl DirectScheduler {
             .position(|t| t.pid == pid && t.user_token == user_token && t.node_id == node_id)
             .ok_or(SchedulerErr::InvalidGraph)?;
         inflight.swap_remove(index);
-        queue
-            .frontier
-            .finish(pid, user_token, job.priority[node_id as usize]);
+        queue.finish(pid, user_token, job.priority[node_id as usize]);
         drop(inflight);
         drop(queue);
         Ok(())
@@ -698,9 +693,7 @@ impl DirectScheduler {
             let mut q = self.dispatch.lock();
             q.ready
                 .retain(|t| !(t.job.pid == pid && t.job.user_token == user_token));
-            q.frontier
-                .waves
-                .retain(|w| !(w.pid == pid && w.token == user_token));
+            q.waves.retain(|w| !(w.pid == pid && w.token == user_token));
         }
         self.inflight
             .lock()
@@ -708,11 +701,7 @@ impl DirectScheduler {
     }
 
     fn retire_process(&self, pid: u32) {
-        self.dispatch
-            .lock()
-            .frontier
-            .pressure
-            .retain(|p| p.pid != pid);
+        self.dispatch.lock().pressure.retain(|p| p.pid != pid);
     }
 
     fn expired_jobs(&self, now_ns: u64) -> Vec<(u32, u32)> {
@@ -754,7 +743,7 @@ impl DirectScheduler {
         // Only consider runnable graphs. A running-only older graph keeps its
         // sequence but cannot stall other work. Never mix tokens in an S13 batch.
         let graph = if matches!(policy, FCFS_X100 | FCFS_GENERIC | FCFS_A100) {
-            let Some(token) = queue.frontier.oldest_ready(pid) else {
+            let Some(token) = queue.oldest_ready(pid) else {
                 return taken;
             };
             Some(token)
@@ -766,7 +755,7 @@ impl DirectScheduler {
             uniform,
             contention,
         } = if matches!(policy, 12..=16) {
-            queue.frontier.query(pid, graph)
+            queue.frontier(pid, graph)
         } else {
             FrontierInfo::default()
         };
@@ -780,7 +769,7 @@ impl DirectScheduler {
         let mut tier = None;
         let mut steal = false;
         if local != AiTargetHint::AUTO {
-            let (x, a) = queue.frontier.preferred_counts(pid, graph);
+            let (x, a) = queue.preferred_counts(pid, graph);
             let matched = if policy == FCFS_X100 { x } else { a };
             if matched != 0 {
                 tier = Some(local);
@@ -908,23 +897,10 @@ impl DirectTask {
     }
 }
 
+// ── DirectInline 派发状态：就绪队列、活跃层与进程竞争历史 ─────────────
+
 impl DispatchState {
-    fn push(&mut self, task: DirectTask) {
-        self.frontier.on_ready(&task);
-        self.ready.push(task);
-    }
-
-    fn remove(&mut self, i: usize) -> DirectTask {
-        let task = self.ready.remove(i);
-        self.frontier.on_take(&task);
-        task
-    }
-}
-
-// ── DirectInline 调度索引：活跃层和进程竞争历史 ─────────────────────────
-
-impl FrontierState {
-    fn wave_mut(&mut self, job: &GraphJob, depth: u32) -> &mut Wave {
+    fn wave_mut(&mut self, job: &GraphJob, depth: u32) -> &mut WaveStats {
         self.waves
             .iter_mut()
             .find(|w| w.pid == job.pid && w.token == job.user_token && w.depth == depth)
@@ -969,7 +945,7 @@ impl FrontierState {
             .fold((0, 0), |(x, a), w| (x + w.x100, a + w.a100))
     }
 
-    fn on_ready(&mut self, task: &DirectTask) {
+    fn push(&mut self, task: DirectTask) {
         let wave = match self.waves.iter_mut().find(|w| {
             w.pid == task.job.pid && w.token == task.job.user_token && w.depth == task.priority
         }) {
@@ -982,7 +958,7 @@ impl FrontierState {
                     .iter()
                     .any(|w| w.pid == task.job.pid && w.token != task.job.user_token);
                 self.observe_pressure(task.job.pid, overlap);
-                self.waves.push(Wave {
+                self.waves.push(WaveStats {
                     submit_seq: task.job.submit_seq,
                     pid: task.job.pid,
                     token: task.job.user_token,
@@ -1003,9 +979,11 @@ impl FrontierState {
         wave.peak = wave.peak.max(wave.ready);
         wave.urgent +=
             usize::from(task.job.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
+        self.ready.push(task);
     }
 
-    fn on_take(&mut self, task: &DirectTask) {
+    fn remove(&mut self, i: usize) -> DirectTask {
+        let task = self.ready.remove(i);
         let w = self.wave_mut(&task.job, task.priority);
         w.ready -= 1;
         w.x100 -= usize::from(task.target == AiTargetHint::PREFER_X100);
@@ -1013,6 +991,7 @@ impl FrontierState {
         w.running += 1;
         w.urgent -=
             usize::from(task.job.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
+        task
     }
 
     fn finish(&mut self, pid: u32, token: u32, depth: u32) {
@@ -1031,7 +1010,7 @@ impl FrontierState {
     // Fast FIFO is equivalent to the P1 ranking only for tied, zero-gain
     // candidates across *all* graphs of this PID. Separate the cost of
     // ranking from the grain decision: a single graph can still batch.
-    fn query(&self, pid: u32, graph: Option<u32>) -> FrontierInfo {
+    fn frontier(&self, pid: u32, graph: Option<u32>) -> FrontierInfo {
         let mut ready = 0;
         let mut depth = 0;
         let mut running_depth = 0;
@@ -1236,8 +1215,8 @@ mod tests {
                 ]) {
                     t.target = target;
                 }
-                q.frontier.waves[0].x100 = 2;
-                q.frontier.waves[0].a100 = 2;
+                q.waves[0].x100 = 2;
+                q.waves[0].a100 = 2;
             }
             let take = || take_direct_policy(job.pid, 16, 1, policy);
             assert_eq!(take(), vec![(7, local), (7, local + 2)]);
@@ -1285,11 +1264,7 @@ mod tests {
         deg[17] = 16;
         let job = enqueue_direct(deg, succ);
         assert_eq!(
-            DIRECT_SCHEDULER
-                .dispatch
-                .lock()
-                .frontier
-                .query(job.pid, None),
+            DIRECT_SCHEDULER.dispatch.lock().frontier(job.pid, None),
             FrontierInfo {
                 ready: 1,
                 uniform: false,
@@ -1303,11 +1278,7 @@ mod tests {
         };
         finish(0);
         assert_eq!(
-            DIRECT_SCHEDULER
-                .dispatch
-                .lock()
-                .frontier
-                .query(job.pid, None),
+            DIRECT_SCHEDULER.dispatch.lock().frontier(job.pid, None),
             FrontierInfo {
                 ready: 16,
                 uniform: true,
@@ -1325,11 +1296,7 @@ mod tests {
             finish(id);
         }
         assert_eq!(
-            DIRECT_SCHEDULER
-                .dispatch
-                .lock()
-                .frontier
-                .query(job.pid, None),
+            DIRECT_SCHEDULER.dispatch.lock().frontier(job.pid, None),
             FrontierInfo {
                 ready: 1,
                 uniform: false,
@@ -1339,11 +1306,7 @@ mod tests {
         assert_eq!(take_direct_policy(job.pid, 16, 1, 12), vec![(7, 16)]);
         finish(16);
         assert_eq!(
-            DIRECT_SCHEDULER
-                .dispatch
-                .lock()
-                .frontier
-                .query(job.pid, None),
+            DIRECT_SCHEDULER.dispatch.lock().frontier(job.pid, None),
             FrontierInfo {
                 ready: 1,
                 uniform: false,
@@ -1351,7 +1314,7 @@ mod tests {
             }
         );
         retire_process(job.pid);
-        assert!(DIRECT_SCHEDULER.dispatch.lock().frontier.waves.is_empty());
+        assert!(DIRECT_SCHEDULER.dispatch.lock().waves.is_empty());
     }
 
     #[test]
@@ -1367,11 +1330,7 @@ mod tests {
         assert!(take_direct_policy(999, 16, 1, 12).is_empty());
         assert_eq!(take_direct_policy(wave.pid, 16, 1, 12), vec![(8, 0)]);
         assert_eq!(
-            DIRECT_SCHEDULER
-                .dispatch
-                .lock()
-                .frontier
-                .query(wave.pid, None),
+            DIRECT_SCHEDULER.dispatch.lock().frontier(wave.pid, None),
             FrontierInfo {
                 ready: 32,
                 uniform: false,
@@ -1381,11 +1340,7 @@ mod tests {
         assert_eq!(take_direct_policy(wave.pid, 16, 1, 12), vec![(7, 0)]);
         fail_job(&chain);
         assert_eq!(
-            DIRECT_SCHEDULER
-                .dispatch
-                .lock()
-                .frontier
-                .query(wave.pid, None),
+            DIRECT_SCHEDULER.dispatch.lock().frontier(wave.pid, None),
             FrontierInfo {
                 ready: 31,
                 uniform: true,
@@ -1401,7 +1356,7 @@ mod tests {
             fail_job(&next);
         }
         retire_process(wave.pid);
-        assert!(DIRECT_SCHEDULER.dispatch.lock().frontier.waves.is_empty());
+        assert!(DIRECT_SCHEDULER.dispatch.lock().waves.is_empty());
     }
 
     #[test]
@@ -1616,7 +1571,7 @@ mod tests {
         assert!(job.is_notified());
         assert!(!has_direct_ready(job.pid));
         assert!(DIRECT_SCHEDULER.expired_jobs(20).is_empty());
-        assert!(DIRECT_SCHEDULER.dispatch.lock().frontier.waves.is_empty());
+        assert!(DIRECT_SCHEDULER.dispatch.lock().waves.is_empty());
         assert_eq!(Arc::strong_count(&job), 1);
     }
 
@@ -1628,7 +1583,7 @@ mod tests {
         let new = enqueue_direct(vec![0, 0, 2], vec![vec![2], vec![2], vec![]]);
         old.complete_node(0);
         assert_eq!(new.unlocks[1].load(Ordering::Relaxed), 0);
-        assert_eq!(DIRECT_SCHEDULER.dispatch.lock().frontier.waves[0].urgent, 0);
+        assert_eq!(DIRECT_SCHEDULER.dispatch.lock().waves[0].urgent, 0);
         retire_process(new.pid);
     }
 
