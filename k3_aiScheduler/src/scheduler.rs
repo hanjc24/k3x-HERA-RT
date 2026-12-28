@@ -9,7 +9,7 @@
 //! 状态再锁在飞表；释放后才能推进图。等待、唤醒及算子执行不持队列锁。
 
 use crate::{K3SchedulerOps, kd_kring::TaskLink};
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use alloc::{collections::vec_deque::VecDeque, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use k3_aiUabi::error::SchedulerErr;
@@ -64,14 +64,14 @@ struct GraphJob {
     priority: Vec<u32>,
     wide: bool,
     // Advisory only. Queue selection must never acquire the graph state lock.
-    unlocks: Arc<[AtomicUsize]>,
+    unlocks: Box<[AtomicUsize]>,
     /// 运行期状态。
     state: Mutex<GraphState>,
     /// completion 发送器，发出后置空，避免重复通知。
     complete_sender: Mutex<Option<Sender<'static>>>,
     completion_gate: CompletionGate,
     // Drop after sender and after the last queued/running worker releases its Arc.
-    _resources: alloc::boxed::Box<dyn Send + Sync>,
+    _resources: Box<dyn Send + Sync>,
 }
 
 /// 全局 ready 队列里的一项：某个图的某个节点已就绪。
@@ -84,14 +84,11 @@ struct KernelTask {
 
 /// 一个已就绪、等待用户态执行线程来取的 DirectInline 节点。
 struct DirectTask {
-    target: AiTargetHint,
-    wide: bool,
-    pid: u32,
-    user_token: u32,
-    unlocks: Arc<[AtomicUsize]>,
+    job: Arc<GraphJob>,
     node_id: u32,
-    /// 关键路径长度（越大越先派发）。
+    /// 与 KernelTask 一样缓存排序键；选核提示也在扫描就绪队列时频繁读取。
     priority: u32,
+    target: AiTargetHint,
     /// 该节点允许的最晚完成时刻（单调纳秒；0 表示不设超时）。
     deadline_ns: u64,
 }
@@ -231,9 +228,9 @@ fn initial_ready(indegree: &[usize]) -> Vec<u32> {
 }
 
 /// O(V+E) once. Each successor contributes once, initially or on 2 -> 1.
-fn unlock_index(succ: &[Vec<u32>], indegree: &[usize]) -> (Vec<u32>, Arc<[AtomicUsize]>) {
+fn unlock_index(succ: &[Vec<u32>], indegree: &[usize]) -> (Vec<u32>, Box<[AtomicUsize]>) {
     let mut pending = vec![0; succ.len()];
-    let gains: Arc<[AtomicUsize]> = (0..succ.len()).map(|_| AtomicUsize::new(0)).collect();
+    let gains: Box<[AtomicUsize]> = (0..succ.len()).map(|_| AtomicUsize::new(0)).collect();
     for (from, edges) in succ.iter().enumerate() {
         for &to in edges {
             pending[to as usize] ^= from as u32;
@@ -307,7 +304,7 @@ impl GraphJob {
                         let mut q = DIRECT_QUEUE.lock();
                         if self.unlocks[last].fetch_add(1, Ordering::Relaxed) == 0
                             && q.iter().any(|t| {
-                                t.node_id as usize == last && Arc::ptr_eq(&t.unlocks, &self.unlocks)
+                                t.node_id as usize == last && core::ptr::eq(t.job.as_ref(), self)
                             })
                         {
                             let w = q
@@ -367,11 +364,11 @@ fn current_ops() -> Option<Arc<dyn K3SchedulerOps>> {
 /// `'k_graph'` 为内核 vdso 里的图数据；这里只使用已经内核私有化的 `TaskLink`。
 pub fn run_graph(
     user_token: u32,
-    caller: alloc::boxed::Box<dyn K3SchedulerOps>,
+    caller: Box<dyn K3SchedulerOps>,
     complete_sender: Sender<'static>,
     completion_gate: CompletionGate,
     tasklink: TaskLink,
-    resources: alloc::boxed::Box<dyn Send + Sync>,
+    resources: Box<dyn Send + Sync>,
 ) -> Result<(), SchedulerErr> {
     let ops: Arc<dyn K3SchedulerOps> = Arc::from(caller);
     KERNEL_SCHEDULER.ensure_workers(&ops);
@@ -467,21 +464,15 @@ fn dispatch_ready(job: &Arc<GraphJob>, ready: Vec<u32>) {
         let priority = job.priority.get(node_id as usize).copied().unwrap_or(0);
         if path == AiExecPath::DIRECT_INLINE {
             direct = true;
-            DIRECT_QUEUE.lock().push(
-                DirectTask {
-                    target: job.nodes[node_id as usize]
-                        .as_ref()
-                        .map_or(AiTargetHint::AUTO, |n| n.desc.target_hint),
-                    wide: job.wide,
-                    pid: job.pid,
-                    user_token: job.user_token,
-                    unlocks: job.unlocks.clone(),
-                    node_id,
-                    priority,
-                    deadline_ns,
-                },
-                job.submit_seq,
-            );
+            DIRECT_QUEUE.lock().push(DirectTask {
+                target: job.nodes[node_id as usize]
+                    .as_ref()
+                    .map_or(AiTargetHint::AUTO, |n| n.desc.target_hint),
+                job: Arc::clone(job),
+                node_id,
+                priority,
+                deadline_ns,
+            });
         } else {
             kernel = true;
 
@@ -640,57 +631,56 @@ impl KernelScheduler {
 // ── DirectInline：队列、领取与回报 ────────────────────────────────────────────────────
 
 impl DirectQueue {
-    fn push(&mut self, task: DirectTask, submit_seq: usize) {
-        let wave =
-            match self.waves.iter_mut().find(|w| {
-                w.pid == task.pid && w.token == task.user_token && w.depth == task.priority
-            }) {
-                Some(w) => w,
-                None => {
-                    // Observe overlap at publication, before the first take.
-                    // Age by new waves (not by polling rate or wall time).
-                    let overlap = self
-                        .waves
-                        .iter()
-                        .any(|w| w.pid == task.pid && w.token != task.user_token);
-                    if let Some(i) = self.pressure.iter().position(|p| p.0 == task.pid) {
-                        if overlap {
-                            self.pressure[i].1 = PRESSURE_WAVES;
-                        } else {
-                            self.pressure[i].1 -= 1;
-                            if self.pressure[i].1 == 0 {
-                                self.pressure.swap_remove(i);
-                            }
+    fn push(&mut self, task: DirectTask) {
+        let wave = match self.waves.iter_mut().find(|w| {
+            w.pid == task.job.pid && w.token == task.job.user_token && w.depth == task.priority
+        }) {
+            Some(w) => w,
+            None => {
+                // Observe overlap at publication, before the first take.
+                // Age by new waves (not by polling rate or wall time).
+                let overlap = self
+                    .waves
+                    .iter()
+                    .any(|w| w.pid == task.job.pid && w.token != task.job.user_token);
+                if let Some(i) = self.pressure.iter().position(|p| p.0 == task.job.pid) {
+                    if overlap {
+                        self.pressure[i].1 = PRESSURE_WAVES;
+                    } else {
+                        self.pressure[i].1 -= 1;
+                        if self.pressure[i].1 == 0 {
+                            self.pressure.swap_remove(i);
                         }
-                    } else if overlap {
-                        // Advisory only: bound history even if a PID vanishes
-                        // through timeout rather than explicit retirement.
-                        if self.pressure.len() == 64 {
-                            self.pressure.remove(0);
-                        }
-                        self.pressure.push((task.pid, PRESSURE_WAVES));
                     }
-                    self.waves.push(Wave {
-                        submit_seq,
-                        pid: task.pid,
-                        token: task.user_token,
-                        depth: task.priority,
-                        ready: 0,
-                        running: 0,
-                        urgent: 0,
-                        peak: 0,
-                        x100: 0,
-                        a100: 0,
-                    });
-                    self.waves.last_mut().unwrap()
+                } else if overlap {
+                    // Advisory only: bound history even if a PID vanishes
+                    // through timeout rather than explicit retirement.
+                    if self.pressure.len() == 64 {
+                        self.pressure.remove(0);
+                    }
+                    self.pressure.push((task.job.pid, PRESSURE_WAVES));
                 }
-            };
+                self.waves.push(Wave {
+                    submit_seq: task.job.submit_seq,
+                    pid: task.job.pid,
+                    token: task.job.user_token,
+                    depth: task.priority,
+                    ready: 0,
+                    running: 0,
+                    urgent: 0,
+                    peak: 0,
+                    x100: 0,
+                    a100: 0,
+                });
+                self.waves.last_mut().unwrap()
+            }
+        };
         wave.ready += 1;
         wave.x100 += usize::from(task.target == AiTargetHint::PREFER_X100);
         wave.a100 += usize::from(task.target == AiTargetHint::PREFER_A100);
         wave.peak = wave.peak.max(wave.ready);
         wave.urgent +=
-            usize::from(task.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
+            usize::from(task.job.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
         self.tasks.push(task);
     }
 
@@ -699,13 +689,16 @@ impl DirectQueue {
         let w = self
             .waves
             .iter_mut()
-            .find(|w| w.pid == task.pid && w.token == task.user_token && w.depth == task.priority)
+            .find(|w| {
+                w.pid == task.job.pid && w.token == task.job.user_token && w.depth == task.priority
+            })
             .unwrap();
         w.ready -= 1;
         w.x100 -= usize::from(task.target == AiTargetHint::PREFER_X100);
         w.a100 -= usize::from(task.target == AiTargetHint::PREFER_A100);
         w.running += 1;
-        w.urgent -= usize::from(task.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
+        w.urgent -=
+            usize::from(task.job.unlocks[task.node_id as usize].load(Ordering::Relaxed) != 0);
         task
     }
 
@@ -846,8 +839,8 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
         }
     }
     let eligible = |t: &DirectTask| {
-        t.pid == pid
-            && graph.is_none_or(|token| t.user_token == token)
+        t.job.pid == pid
+            && graph.is_none_or(|token| t.job.user_token == token)
             && tier.is_none_or(|hint| {
                 if hint == AiTargetHint::AUTO {
                     !matches!(
@@ -864,21 +857,21 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
         let Some(i) = queue.iter().position(eligible) else {
             return taken;
         };
-        if uniform || queue[i].wide {
+        if uniform || queue[i].job.wide {
             let task = queue.remove(i);
             INFLIGHT.lock().push(InFlight {
                 pid,
-                user_token: task.user_token,
+                user_token: task.job.user_token,
                 node_id: task.node_id,
                 deadline_ns: task.deadline_ns,
             });
-            return vec![(task.user_token, task.node_id)];
+            return vec![(task.job.user_token, task.node_id)];
         }
     }
     let ready = if matches!(policy, 12..=16) {
         ready
     } else {
-        queue.iter().filter(|t| t.pid == pid).count()
+        queue.iter().filter(|t| t.job.pid == pid).count()
     };
     let consumers = consumers.max(1);
     let cap = match policy {
@@ -910,7 +903,7 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
             .filter(|(_, t)| eligible(t))
             .map(|(i, t)| {
                 let (score, gain) = if dynamic {
-                    let gain = t.unlocks[t.node_id as usize].load(Ordering::Relaxed);
+                    let gain = t.job.unlocks[t.node_id as usize].load(Ordering::Relaxed);
                     (rank(t.priority, gain, scarce), gain)
                 } else {
                     let depth = if matches!(policy, 0 | 9) {
@@ -945,10 +938,10 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
 
     let mut inflight = INFLIGHT.lock();
     for task in tasks {
-        taken.push((task.user_token, task.node_id));
+        taken.push((task.job.user_token, task.node_id));
         inflight.push(InFlight {
-            pid: task.pid,
-            user_token: task.user_token,
+            pid: task.job.pid,
+            user_token: task.job.user_token,
             node_id: task.node_id,
             deadline_ns: task.deadline_ns,
         });
@@ -958,7 +951,11 @@ pub fn take_direct_policy(pid: u32, max: usize, consumers: usize, policy: u32) -
 
 /// 当前 pid 就绪的 DirectInline 节点数（供自适应批量/预测使用）。
 pub fn direct_ready_count(pid: u32) -> usize {
-    DIRECT_QUEUE.lock().iter().filter(|t| t.pid == pid).count()
+    DIRECT_QUEUE
+        .lock()
+        .iter()
+        .filter(|t| t.job.pid == pid)
+        .count()
 }
 
 /// 用户执行线程取一个就绪的 DirectInline 节点（按 pid 归属）。
@@ -970,7 +967,7 @@ pub fn take_direct_ready(pid: u32) -> Option<(u32, u32)> {
 
 /// 当前 pid 是否有就绪的 DirectInline 节点（供阻塞等待的条件使用）。
 pub fn has_direct_ready(pid: u32) -> bool {
-    DIRECT_QUEUE.lock().iter().any(|t| t.pid == pid)
+    DIRECT_QUEUE.lock().iter().any(|t| t.job.pid == pid)
 }
 
 /// 用户执行线程回报一个 DirectInline 节点完成（`success=false` 表示失败）。
@@ -1041,7 +1038,7 @@ fn fail_job(job: &Arc<GraphJob>) {
     {
         let mut q = DIRECT_QUEUE.lock();
         q.tasks
-            .retain(|t| !(t.pid == pid && t.user_token == user_token));
+            .retain(|t| !(t.job.pid == pid && t.job.user_token == user_token));
         q.waves.retain(|w| !(w.pid == pid && w.token == user_token));
     }
     INFLIGHT
@@ -1084,7 +1081,7 @@ pub fn reap(now_ns: u64, pid_alive: &dyn Fn(u32) -> bool) {
         queue
             .iter()
             .filter(|t| t.deadline_ns != 0 && t.deadline_ns <= now_ns)
-            .map(|t| (t.pid, t.user_token))
+            .map(|t| (t.job.pid, t.job.user_token))
             .collect()
     };
     {
@@ -1452,6 +1449,21 @@ mod tests {
             completion_gate: CompletionGate::default(),
             _resources: alloc::boxed::Box::new(()),
         })
+    }
+
+    #[test]
+    fn direct_queue_owns_job_but_inflight_is_only_a_receipt() {
+        let _serial = REGISTRY_TEST.lock();
+        let job = enqueue_direct(vec![0, 0], vec![vec![], vec![]]);
+        let weak = Arc::downgrade(&job);
+        // Local handle, registry and two ready nodes.
+        assert_eq!(Arc::strong_count(&job), 4);
+        assert_eq!(take_direct_ready(job.pid), Some((7, 0)));
+        assert_eq!(Arc::strong_count(&job), 3);
+        retire_process(job.pid);
+        assert_eq!(Arc::strong_count(&job), 1);
+        drop(job);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
